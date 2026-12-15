@@ -112,7 +112,7 @@ int main(int argc, char** argv) {
     CK(cudaMemcpy(didx, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice));
     mmq::iota(dident, P, nullptr);
 
-    // the decode path (as forward.cpp's moe_apply runs a window's rows, and below 12.0 a chunk's) for the first n tokens
+    // the decode path (as forward_ops.hpp's moe_apply runs a window's rows, and below 12.0 a chunk's) for the first n tokens
     std::vector<unsigned long long> blobs(E);
     for (int e = 0; e < E; ++e) blobs[(size_t) e] = (unsigned long long) (uintptr_t) (dev + (size_t) e * blob);
     CK(cudaMemcpy(dblobs, blobs.data(), blobs.size() * 8, cudaMemcpyHostToDevice));
@@ -125,7 +125,7 @@ int main(int argc, char** argv) {
     };
     if (!run_tiles(N, dy_old)) { std::printf("decode run failed\n"); return 1; }
 
-    // the grouped path (as forward.cpp's moe_apply runs it)
+    // the grouped path (as forward_ops.hpp's moe_apply runs it)
     mmq::load(kType, 2 * F);
     mmq::load(kType, H);
     mmq::Context ctx;
@@ -228,7 +228,7 @@ int main(int argc, char** argv) {
     };
 
     if (!fp4_cores) {
-        // below 12.0 a chunk runs the decode kernels some rows at a time (forward.cpp's moe_apply): they hold against the
+        // below 12.0 a chunk runs the decode kernels some rows at a time (forward_ops.hpp's moe_apply): they hold against the
         // reference and MMQ, and a token's rows keep their bits in a smaller batch
         const double r_ref = host_ref(nullptr);
         if (!run_tiles(N / 2, dy_new)) { std::printf("decode half run failed\n"); return 1; }
@@ -242,7 +242,7 @@ int main(int argc, char** argv) {
         return r_ref < 0.01 && rel < 0.05 && bad == 0 ? 0 : 1;
     }
 
-    // the FP4 block-scaled path, as forward.cpp's moe_apply runs it, for the first n tokens: y by pair index, H16 by entry
+    // the FP4 block-scaled path, as forward_ops.hpp's moe_apply runs it, for the first n tokens: y by pair index, H16 by entry
     void *da4x, *da4h;
     float *dgsx, *dgsh, *dy_fp4;
     int32_t *dtile, *dblk;
