@@ -514,6 +514,10 @@ __global__ void __launch_bounds__(C::NT - 32, 1) gemm_ada_kernel(const __grid_co
             const int st = kt % C::ST;
             const unsigned char* as = act + st * C::BT * BK;
             const unsigned char* ws = wt + st * C::BR * BK;
+            if (p.seg[pc.si].planes) {   // as gemm_kernel: every thread decodes its share of the stage, then all read it
+                decode_planes<C>(wt + st * C::BR * BK, tid);
+                __syncthreads();
+            }
             unsigned af[2][C::MT][4], bf[2][C::MR][2];
             auto ld = [&](int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
 #pragma unroll
