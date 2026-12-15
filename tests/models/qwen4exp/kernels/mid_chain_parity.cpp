@@ -349,7 +349,7 @@ static int a3b_bench() {
         K::MidChainArgs a;
         a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo; a.type_q = a.type_z = a.type_o = 14;
         a.rec = l.rec; a.bo = bo; a.ord = ord;
-        a.out = K::mid_chain_out_exact(14, l.wo);
+        a.out = K::mid_chain_out_exact(14, l.wo, ZV, N);
         return a;
     };
     if (!K::mid_chain_supported(margs(ls[0], 1, 0))) { std::printf("a3b bench: the mid chain does not take this shape\n"); return 1; }
@@ -452,6 +452,16 @@ static int a3b_bench() {
 // sets); the stamping build runs on the device's grid and the smallest, with its points checked to stay in their CTA's
 // record.  Random inputs; Q6_K and Q8_0 projections.
 static int a3b_parity() {
+    {   // the compute capability 8.9 mid chain covers Flash-Next's width alone: the A3B's windows run the unfused kernels
+        int cc_dev = 0, cc_major = 0, cc_minor = 0;
+        CK(cudaGetDevice(&cc_dev));
+        CK(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cc_dev));
+        CK(cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, cc_dev));
+        if (cc_major == 8 && cc_minor == 9) {
+            std::printf("mid_chain_parity --a3b-parity: not on compute capability 8.9\n");
+            return 77;
+        }
+    }
     namespace Q = basalt::models::qwen4exp;
     Q::active_shape_index_ref() = Q::kA3bShape;
     const int N = 2048, HV = 32, HK = 16, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S, NQ = C, NZ = ZV, NO = N, NB = N / 256;
@@ -518,7 +528,7 @@ static int a3b_parity() {
             K::MidChainArgs a;
             a.ctas = grid; a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo; a.type_q = a.type_z = a.type_o = l.ty;
             a.rec = l.rec; a.bo = bo;
-            a.out = K::mid_chain_out_exact(l.ty, l.wo);
+            a.out = K::mid_chain_out_exact(l.ty, l.wo, ZV, NO);
             return a;
         };
         const bool out = margs(1, 0).out;
@@ -688,7 +698,7 @@ int main(int argc, char** argv) {
         a.rec_flags = std::getenv("MCP_RECFLAGS") != nullptr;
         a.T = T; a.xq = b.xq1; a.wq = w.wq; a.wz = w.wz; a.wo = w.wo; a.type_q = w.tq; a.type_z = w.tz; a.type_o = w.to;
         a.rec = w.rec; a.rec.yq = alias ? b.xq1 : b.yq; a.bo = b.bo2;
-        a.out = K::mid_chain_out_exact(w.to, w.wo);
+        a.out = K::mid_chain_out_exact(w.to, w.wo, ZV, N);
         return a;
     };
     auto reset = [&] {
