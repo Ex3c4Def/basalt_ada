@@ -7,9 +7,7 @@ CONTRIBUTING.md rules against other architectures and the parity-test requiremen
 must stay exactly as it was. Do not git commit, push or delete anything unless the user asks.
 
 ## State
-Builds and runs on the 4090. The first port changed 14 files (CMakeLists.txt, src/core/device.cu, qwen4exp's dec_gdn,
-dec_gdn_rec, dec_moe, dense_tc, hc_fused, verify_kernels, prefill experts and layout, src/kernels/cuda/gu2.cuh,
-src/prefill/mmq/mmq_common.cuh, src/program/gpu_select.cpp); each upstream merge below says what 8.9 needed since.
+Builds and runs on the 4090; each upstream merge below says what 8.9 needed beyond the first port's 14 files.
 
 ## Build (Windows, docs/platforms.md has the details)
 Needs Visual Studio 2022 C++ tools, CUDA 13.x, CMake 3.24+, Ninja. The desktop app does not load vcvars, so use
@@ -49,7 +47,7 @@ the fallback so the trap is never launched.
   branch is open, after a join on the L2 read-ahead. `--exp hc_ada=0` runs hc8_gr's kernels. The router, the q8_1 rows
   and the draft graphs stay outside it. Development A/Bs at 450 W: +3.17% decode (token-weighted) over `hc_ada=0` on
   upstream 0.6, +6.8% decode_tps on 0.7.0's arithmetic (HC_READ_ADA_PLAN.md).
-- Route: without a peer, staged share or shared gate, `dec_moe_route` on 8.9 takes `dm_plan_ada_kernel` (block 0 plans, the
+- Route: without a peer or shared gate, `dec_moe_route` on 8.9 takes `dm_plan_ada_kernel` (block 0 plans, the
   others go straight to the q8_1 rows) and `dm_ring_ada_kernel` (one block publishes the header and x in 16-byte stores and
   rings; blocks for the warm-up's rows do not hold the doorbell back, so those rows may land after it, which changes no
   output). `--exp dm_route_ada=0` runs `dm_route_kernel`, which is unchanged. `dm_route_ada_parity`: 0 differing bytes in
@@ -106,10 +104,8 @@ the fallback so the trap is never launched.
   two equal cards): CUDA0's half called `dense_tc_pair`, which exits on 8.9, and the cluster `dec_gdn_rec`. On 8.9 it now
   runs qkv and z as two `dense_proj` and `dec_gdn_rec_split` + `dec_gdn_rec_norm` (the same bits as `dec_gdn_rec`,
   gdn_window.hpp); sm_120 is unchanged. The peer's mixer item already used the split form.
-- `gdn_head_split_parity` runs on 8.9 (split recurrence only, both ranks on the one card): the slices, the in-place head map
-  and the peer item's q8_1 rows are bitwise. It fails one tolerance: the combined out projection's max error against the
-  CPU must stay within 2x the whole layer's, and is 2.3-3.0x in 11 of 60 cases (RMS within 1.2x). That is the rounding of
-  the two-part sum, the same arithmetic as on sm_120; the threshold was left as it is.
+- `gdn_head_split_parity` (both ranks on one card): bitwise but the combined out projection, 2.3-3.0x the layer's max
+  error in 11 of 60 cases (the threshold is 2x; the two-part sum's rounding, as on sm_120; left as it is).
 - `dec_gdn_parity` runs on 8.9 (modes 2 and 3 and the segment kernels the batch window uses there): PASS, bitwise.
   `peer_share_parity` runs with the share on the one card: ok. `ds41_peer_parity` passes with one card.
 - Not run end to end, for want of a second card: the expert tier, the layer split and its overlapped windows, the prompt
@@ -189,10 +185,6 @@ the fallback so the trap is never launched.
 - Hy4-flash builds for 8.9 as it is (f16 mma, ldmatrix, cp.async, e4m3 cvt, NVFP4 experts through MMQ; `attend_mma_kernel`
   opts in to 85,760 of 101,376 bytes); parity tests pass, no pack (158.7 GB) run; `file_expert_repin_test` fails on Windows
   (Linux's unpinned RAM copy). Output identical, SASS upstream's, A/B 202.2 / 203.0; +58: #444 replaced the fork's FP4-Local.
-
-## PCIe share of solo decode windows (experiment, 2026-11-20)
-- `--exp solo_stage=1` (`stage_frac`, `stage_min`; [keys](docs/configuration/diagnostics.md)) stages CPU misses over PCIe
-  in solo windows: no share wins (8 seeds; 0.1-0.35 -2.9..+2.2 %, 0.5 -13.7 %); 0.2-0.5 ms a pass, and the text changes.
 
 ## Upstream 0.5.5: Inkling 2 Mini (merged 2026-11-23)
 - Inkling 2 (src/models/inkling2) checks no compute capability. On 8.9 its fused window attention (a cluster of eight
@@ -292,8 +284,15 @@ the fallback so the trap is never launched.
   with drafting on and off at one placement. A 16K read keeps the GPU 91-96 % busy (nsys): MMQ experts 41 % (products
   25, quantize, gather, SwiGLU, combine 16), int8 projections, attention, hyper-connections 13-14 % each. Each read
   lends expert slots to its buffers and refills them before the first token (CLI 4.19 GiB, 173 ms): 64K beats 16K.
-- A served model makes up to 64 slots unless `max-running` caps them: here they take 3.9 GiB of the experts' room,
-  so a single user is faster with `max-running` 1 (the table's first two rows).
+- 64 slots took 3.9 GiB of the experts' room (the first row); `max-running` defaults to 1 since 0.7.2.
+
+## Upstream 0.7.2+189: Qwen4-35B-A3B MXFP8, the DMTP drafter, no staged share (merged 2026-12-15)
+- #1248 removed the staged share (and the fork's `--exp solo_stage`). New 8.9 paths: DeepSeek's indexer on bf16 MMAs
+  below 10.0 (2b837c9f: MXFP4 MMA), dense_sk_q8 from 8.0 (was a trap), the int8 GEMM's BF16 store, fp4_cvt.cuh's E2M1.
+- CPU 165/166 (`community_row_fix_test`: WinError 206), GPU 228, 17 skip, the 6 known fails; SASS of 64 files upstream's.
+  Flash-Next: conv / prose other texts from 27e02db1's int8 Q8_0 prompt projections (identical with that route off).
+  A/B, relaxed DDR5-4800: decode level (-2.0 / +4.4 % a pair), 16K +8.5 %, 64K +2.7 %, 0.4 GiB fewer experts on the
+  card; `q80p_screen_kernel` (c2ee76e0) spills on 8.9 at 5-8 columns.
 
 ## When a new build fails on the card
 An illegal-instruction or launch failure means a `__trap()` stub was launched: rerun with `CUDA_LAUNCH_BLOCKING=1`
