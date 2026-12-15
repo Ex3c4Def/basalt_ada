@@ -170,29 +170,18 @@ the fallback so the trap is never launched.
   3.37e-5 against 3e-5): its tf32 mma accumulates below fp32 (the test's own comment), and the engine no longer calls it.
   `bf16_rows_dot` itself passes. The thresholds were left as they are.
 
-## Upstream's own Ada peer and the rest of 0.4.1 (merged 2026-11-18)
-- Upstream's `-DPEER_ADA=ON` (#343) compiled a list of peer-tier files for sm_89; here it adds 89 to
-  `CMAKE_CUDA_ARCHITECTURES` instead (the start refuses a card whose code the build lacks, `build_archs.hpp`).
-  gdn_window.cu keeps the fork's `REC_NO_CLUSTER` stubs; the rest adds no instruction 8.9 lacks. `gqa_attn_parity`
-  takes the 4090's own bits below 9.0.
-- Output: int8 KV identical; fp16 KV differs from the first token by upstream's design (c8f54503: q and p rounded to
-  fp16, one fp16 mma). sm_120 SASS as upstream's but for verify_kernels.cu's two kernels whose constant-bank load reads
-  offset 8 instead of 0 (the fork's `g_l2_ahead_sink` comes first in the address table; the same instructions).
-- Speed (2 rotated pairs, engine_bench community, int8 KV, 450 W, DDR5-4800): decode_tps 197.4 against 197.9; prefill
-  16K +1.8 %, 64K -3.6 % from where the adaptive swaps left the experts.
-
-## Upstream 0.5.0: Hy4-flash, and 0.5.0+58: the shared routing flags (merged 2026-11-20)
-- Hy4-flash builds for 8.9 as it is (f16 mma, ldmatrix, cp.async, e4m3 cvt, NVFP4 experts through MMQ; `attend_mma_kernel`
-  opts in to 85,760 of 101,376 bytes); parity tests pass, no pack (158.7 GB) run; `file_expert_repin_test` fails on Windows
-  (Linux's unpinned RAM copy). Output identical, SASS upstream's, A/B 202.2 / 203.0; +58: #444 replaced the fork's FP4-Local.
-
-## Upstream 0.5.5: Inkling 2 Mini (merged 2026-11-23)
-- Inkling 2 (src/models/inkling2) checks no compute capability. On 8.9 its fused window attention (a cluster of eight
-  blocks) traps (`INK_NO_CLUSTER`) and `attention_window` takes upstream's split and combine (the same bits); its prompt
-  NVFP4 experts take MMQ below 12.x (`fp4_cores()`); its bulk L2 prefetches run a line at a time below 9.0.
-- The drafter's `head_final_kernel` read the pick back from the restrict-qualified `*prev` that thread 0 stored; the
-  sm_89 compiler hoists that load above the barrier (sm_120's does not). Below 9.0 the pick comes from shared memory.
-- CPU 100/100, GPU the 3 known fails; output identical; SASS of 31 files as upstream's; A/B -0.5 % (one slow run).
+## Upstream 0.4.1 to 0.5.5: upstream's Ada peer, Hy4-flash, Inkling 2 Mini (merged 2026-11-18 to 11-23)
+- 0.4.1: upstream's `-DPEER_ADA=ON` (#343) compiled a list of peer-tier files for sm_89; here it adds 89 to
+  `CMAKE_CUDA_ARCHITECTURES` (the start refuses a card whose code the build lacks, `build_archs.hpp`). fp16 KV output
+  differs by upstream's design (c8f54503). The one known SASS difference: verify_kernels.cu's two kernels load from
+  constant-bank offset 8 instead of 0 (the fork's `g_l2_ahead_sink` comes first in the address table).
+- 0.5.0: Hy4-flash builds for 8.9 as it is (`attend_mma_kernel` opts in to 85,760 of 101,376 bytes); no pack run;
+  `file_expert_repin_test` fails on Windows (Linux's unpinned RAM copy).
+- 0.5.5: Inkling 2's fused window attention (a cluster of eight blocks) traps below 9.0 (`INK_NO_CLUSTER`) and
+  `attention_window` takes upstream's split and combine; prompt NVFP4 experts take MMQ below 12.x (`fp4_cores()`). The
+  drafter's `head_final_kernel` read back `*prev` (restrict, stored by thread 0): the sm_89 compiler hoists that load
+  above the barrier, so below 9.0 the pick comes from shared memory.
+- Each: int8 KV output identical, SASS upstream's, A/B within 1 %.
 
 ## Upstream 0.5.6+32: parallel slots, Inkling's CPU experts and MX8 pack (merged 2026-11-23)
 - Inkling's two prompt GEMMs (#575) were sm_120a only: the Q8_0 projections take `gemm_ada_kernel` below 9.0 (the TMA
@@ -293,6 +282,17 @@ the fallback so the trap is never launched.
   Flash-Next: conv / prose other texts from 27e02db1's int8 Q8_0 prompt projections (identical with that route off).
   A/B, relaxed DDR5-4800: decode level (-2.0 / +4.4 % a pair), 16K +8.5 %, 64K +2.7 %, 0.4 GiB fewer experts on the
   card; `q80p_screen_kernel` (c2ee76e0) spills on 8.9 at 5-8 columns.
+
+## Upstream 0.7.3+573: peer expert copies, the KV floor, files split by role (merged 2026-12-15)
+- The .cu files became .cuh parts of one module: the fork's 8.9 code moved to the part holding its types (q8p_ada:
+  native_mmvq_planes.cuh); `GP_NO_CLUSTER` / `INK_NO_CLUSTER` precede the parts' includes. The build makes `.venv`.
+- New 8.9 gaps: the i8p bit-plane head (`gemm_ada_kernel` decodes the planes), the FP8 prompt hc up mix (two k16 FP16
+  MMAs below 10.0), `basalt doctor` (serve runs it first) takes an 8.9 card. Off on 8.9: the wide-window hc8 read.
+- CPU 180/180, GPU 233 with the 6 known fails and `kv_arena_test` / `elastic_array_test` (WDDM counts a VMM page when
+  its access is set, not when created); SASS of 107 files upstream's; Flash-Next identical at fp16 and int8 K/V.
+- A/B, 450 W, DDR5-4800, Firefox idle: decode -1.2 % (pairs -1.8 / -0.6), 16K level, 64K -7.9 % (second read -3.7 %),
+  kernels equal: 740393c34 pins host RAM up to half the RAM less 3 GiB, so 3.1 GB of RAM experts stay pageable and
+  the refill after a long read copies them at 6.5 GB/s, blocking (Windows, not 8.9).
 
 ## When a new build fails on the card
 An illegal-instruction or launch failure means a `__trap()` stub was launched: rerun with `CUDA_LAUNCH_BLOCKING=1`
