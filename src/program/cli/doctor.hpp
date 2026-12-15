@@ -20,14 +20,15 @@ struct Finding {
 /// the CUDA major this build's runtime is. `driver_name` is the driver's own version ("610.57.04"), empty when unknown.
 Finding check_driver(int driver_cuda, const std::string& driver_name, int need_major);
 
-/// The cards the process sees (`known` false when they could not be listed), against this build's compute capability.
+/// The cards the process sees (`known` false when they could not be listed), against this build's compute capability
+/// and, when `ada` (the build holds 8.9 code, build_archs.hpp), an 8.9 card as well.
 struct DoctorCard {
     int number = -1;          ///< as nvidia-smi numbers it
     std::string name;
     int cc_major = 0, cc_minor = 0;
     unsigned long long vram_mib = 0;   ///< 0 when unknown
 };
-Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_cc);
+Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_cc, bool ada = false);
 
 /// What the machine has, for the JSON report (`basalt doctor --json`). Memory is in MiB; 0 is unknown.
 struct MachineReport {

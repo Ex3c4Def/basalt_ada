@@ -3,6 +3,7 @@
 #include "doctor.hpp"
 #include "serve.hpp"
 
+#include "basalt/build_archs.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/cublas_library.hpp"
 #include "basalt/platform/dynlib.hpp"
@@ -73,7 +74,7 @@ MachineReport machine_report() {
     r.findings.back().id = "driver";
     for (const GpuCard& c : visible_gpus(r.cards_known))
         r.cards.push_back({c.smi, c.name, c.cc_major, c.cc_minor, (unsigned long long) (c.vram >> 20)});
-    r.findings.push_back(check_gpus(r.cards, r.cards_known, BASALT_CUDA_CC));
+    r.findings.push_back(check_gpus(r.cards, r.cards_known, BASALT_CUDA_CC, basalt::build_has_arch(8, 9)));
     r.findings.back().id = "gpu";
     r.findings.push_back(check_cublas());
     r.findings.back().id = "cublas";

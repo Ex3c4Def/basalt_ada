@@ -43,6 +43,15 @@ int main() {
         check(f.problem && has(f.text, "compute capability 12.0") && has(f.text, "found GPU 1 RTX 4090 (8.9)"),
               "an Ada card alone: a problem naming what was found");
     }
+    check(!check_gpus({b4090}, true, 120, true).problem, "a build with 89 takes an Ada card alone");
+    {
+        const Finding f = check_gpus({b4090}, true, 120, false);
+        check(f.problem && has(f.text, "compute capability 12.0 is"), "a build without 89 refuses an Ada card");
+    }
+    {
+        const Finding f = check_gpus({DoctorCard{0, "RTX 3090", 8, 6}}, true, 120, true);
+        check(f.problem && has(f.text, "compute capability 12.0 or 8.9"), "a build with 89 still refuses an sm_86 card");
+    }
     check(check_gpus({b5090}, true, 121).problem, "a 12.1 build refuses a 12.0 card");
     check(!check_gpus({spark}, true, 121).problem, "a 12.1 build takes the GB10");
     {
