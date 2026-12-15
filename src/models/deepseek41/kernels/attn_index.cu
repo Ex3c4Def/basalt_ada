@@ -20,6 +20,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "basalt/kernels/narrow_bf16.cuh"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/prefill_index.hpp"
 #include "cache_rows.cuh"
@@ -496,6 +497,10 @@ __device__ __forceinline__ void cp_wait() {
 // sfa / sfb carry the step's two UE8M0 scale bytes in bits [15:0].
 __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1,
                                                uint32_t sfa, uint32_t sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;
+    __trap();   // no block-scaled MMA below compute capability 10.0: the _ada kernels run there
+#else
     constexpr uint16_t kId = 0;
     asm volatile(
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
@@ -503,10 +508,16 @@ __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], 
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
           "r"(sfa), "h"(kId), "h"(kId), "r"(sfb), "h"(kId), "h"(kId));
+#endif
 }
 
 // Pack 8 scaled floats into 8 consecutive E2M1 nibbles (even index in the low nibble, matching cache_rows.cuh).
 __device__ __forceinline__ uint32_t pack_e2m1x8(float4 f0, float4 f1, float inv_s) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    (void) f0; (void) f1; (void) inv_s;
+    __trap();   // no E2M1 cvt below compute capability 10.0: the _ada kernels run there
+    return 0u;
+#else
     uint32_t out;
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -520,6 +531,7 @@ __device__ __forceinline__ uint32_t pack_e2m1x8(float4 f0, float4 f1, float inv_
         : "f"(f0.x * inv_s), "f"(f0.y * inv_s), "f"(f0.z * inv_s), "f"(f0.w * inv_s),
           "f"(f1.x * inv_s), "f"(f1.y * inv_s), "f"(f1.z * inv_s), "f"(f1.w * inv_s));
     return out;
+#endif
 }
 
 // Pack one 32-dim group of a pre-rounded query head across the 4 consecutive lanes `tig = 0..3` of `group = lane >> 2`.
@@ -820,6 +832,289 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
         stage ^= 1;
     }
     cp_wait<0>();
+}
+
+// Below compute capability 10.0 (no block-scaled FP4 MMA) the same scores come from bf16 MMAs: the queries (rounded to
+// FP4 with power-of-two scales) and the FP4 key rows are exact in bf16, so every product is exact and only the order of
+// the sums of the 128 dims differs from the MXFP4 kernels. Queries and keys are decoded into XOR-swizzled BF16 shared
+// memory and read with ldmatrix into mma.m16n8k16.f32.bf16.bf16.f32.
+template <int kTok>
+constexpr size_t tc_ada_smem_bytes() {
+    return (size_t) kTok * kIdxHeads * kIdxDim * 2 + (size_t) kTcRows * kIdxDim * 2 + (size_t) kTok * kTcRows * 4;
+}
+
+__device__ __forceinline__ int swiz_idx128(int row, int col8) {
+    return row * kIdxDim + ((col8 ^ (row & 7)) << 3);
+}
+
+__device__ __forceinline__ void ldsm4_u16(uint32_t d[4], const void* p) {
+    const uint32_t a = (uint32_t) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
+}
+
+__device__ __forceinline__ void mma16816_bf16(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ uint4 f8_to_bf16x8(const float k[8]) {
+    uint4 u;
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(k[0], k[1]);
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(k[2], k[3]);
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(k[4], k[5]);
+    const __nv_bfloat162 b3 = __floats2bfloat162_rn(k[6], k[7]);
+    u.x = *reinterpret_cast<const uint32_t*>(&b0);
+    u.y = *reinterpret_cast<const uint32_t*>(&b1);
+    u.z = *reinterpret_cast<const uint32_t*>(&b2);
+    u.w = *reinterpret_cast<const uint32_t*>(&b3);
+    return u;
+}
+
+// Eight FP4p key values (eight E2M1 codes and their UE8M0 power-of-two scale byte) as four bf16x2 words, exact.
+__device__ __forceinline__ uint4 fp4p8_to_bf16x8(uint32_t codes, uint32_t scale_byte) {
+    const uint32_t sc = (scale_byte << 7) | (scale_byte << 23);
+    unsigned h[4];
+    kernels::e2m1x8_bf16x2_scaled(codes, sc, h);
+    return make_uint4(h[0], h[1], h[2], h[3]);
+}
+
+template <int kTok>
+__global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 3 : kTok == 4 ? 2 : 1)
+idx_score_tc_ada_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
+                    const int32_t* __restrict__ pos, int n_tokens,
+                    const uint8_t* __restrict__ ik, int n_comp, int ratio,
+                    float w_scale, float* __restrict__ scores) {
+    constexpr int kThreads = kTok * 64;
+    constexpr int kM = kTok * kIdxHeads;
+    extern __shared__ __align__(128) unsigned char tc_ada_smem[];
+    uint16_t* As = reinterpret_cast<uint16_t*>(tc_ada_smem);
+    uint16_t* Bs = As + (size_t) kM * kIdxDim;
+    float* part = reinterpret_cast<float*>(Bs + (size_t) kTcRows * kIdxDim);
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int r8 = lane & 7;
+    const int id = lane >> 3;
+    const int tok = warp >> 1;
+    const int half = warp & 1;
+
+    const int t0 = blockIdx.y * kTok;
+    const int nt = min(kTok, n_tokens - t0);
+    const int n_eff = eff_rows(pos, n_tokens, ratio, n_comp);
+    if (blockIdx.x * kTcRows >= n_eff) return;
+
+    // Load queries [kM][128] into XOR-swizzled BF16 smem (8 floats -> 1 uint4 per iter).
+    for (int i = tid; i < kM * (kIdxDim / 8); i += kThreads) {
+        const int r = i >> 4, col8 = i & 15, t = r >> 5;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (t < nt) {
+            const float* qp = iq + ((size_t) (t0 + t) * kIdxHeads + (r & 31)) * kIdxDim + (col8 << 3);
+            const float4 f0 = *reinterpret_cast<const float4*>(qp);
+            const float4 f1 = *reinterpret_cast<const float4*>(qp + 4);
+            const float kv[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
+            v = f8_to_bf16x8(kv);
+        }
+        *reinterpret_cast<uint4*>(As + swiz_idx128(r, col8)) = v;
+    }
+    const float w0 = tok < nt ? (iw[(t0 + tok) * kIdxHeads + half * 16 + (lane >> 2)] * w_scale) : 0.f;
+    const float w1 = tok < nt ? (iw[(t0 + tok) * kIdxHeads + half * 16 + (lane >> 2) + 8] * w_scale) : 0.f;
+    const int nv_tok = (tok < nt) ? ((pos[t0 + tok] + 1) / ratio) : 0;
+    __syncthreads();
+
+    for (int base = blockIdx.x * kTcRows; base < n_eff; base += gridDim.x * kTcRows) {
+        // Decode kTcRows FP4p key rows into XOR-swizzled BF16 Bs.
+        for (int i = tid; i < kTcRows * (kIdxDim / 8); i += kThreads) {
+            const int r = i >> 4, col8 = i & 15, j = base + r;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (j < n_eff) {
+                const uint8_t* row = ik + (size_t) j * kIdxRowBytes;
+                const uint32_t sw = *reinterpret_cast<const uint32_t*>(row + kIdxDim / 2);
+                v = fp4p8_to_bf16x8(reinterpret_cast<const uint32_t*>(row)[col8], (sw >> (8 * (col8 >> 2))) & 0xffu);
+            }
+            *reinterpret_cast<uint4*>(Bs + swiz_idx128(r, col8)) = v;
+        }
+        __syncthreads();
+
+        float s_even[8], s_odd[8];
+        if (tok < nt) {
+            float acc[8][4];
+#pragma unroll
+            for (int n = 0; n < 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+
+            const int m_base = warp * 16;
+#pragma unroll
+            for (int k0 = 0; k0 < kIdxDim; k0 += 16) {
+                uint32_t a[4];
+                ldsm4_u16(a, As + swiz_idx128(m_base + (id & 1) * 8 + r8, (k0 >> 3) + (id >> 1)));
+#pragma unroll
+                for (int nb = 0; nb < 4; ++nb) {
+                    uint32_t b[4];
+                    ldsm4_u16(b, Bs + swiz_idx128(nb * 16 + (id >> 1) * 8 + r8, (k0 >> 3) + (id & 1)));
+                    mma16816_bf16(acc[2 * nb], a, b[0], b[1]);
+                    mma16816_bf16(acc[2 * nb + 1], a, b[2], b[3]);
+                }
+            }
+
+            // In-register ReLU * w_scaled reduction across the 16 heads owned by this warp.
+#pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                float se = fmaxf(acc[n][0], 0.f) * w0 + fmaxf(acc[n][2], 0.f) * w1;
+                float so = fmaxf(acc[n][1], 0.f) * w0 + fmaxf(acc[n][3], 0.f) * w1;
+                se += __shfl_xor_sync(0xffffffffu, se, 16);
+                so += __shfl_xor_sync(0xffffffffu, so, 16);
+                se += __shfl_xor_sync(0xffffffffu, se, 8);
+                so += __shfl_xor_sync(0xffffffffu, so, 8);
+                se += __shfl_xor_sync(0xffffffffu, se, 4);
+                so += __shfl_xor_sync(0xffffffffu, so, 4);
+                s_even[n] = se;
+                s_odd[n] = so;
+            }
+            if (half == 0 && lane < 4) {
+#pragma unroll
+                for (int n = 0; n < 8; ++n) {
+                    part[tok * kTcRows + n * 8 + lane * 2] = s_even[n];
+                    part[tok * kTcRows + n * 8 + lane * 2 + 1] = s_odd[n];
+                }
+            }
+        }
+        __syncthreads();
+        if (half == 1 && tok < nt && lane < 4) {
+            float* out_row = scores + (size_t) (t0 + tok) * n_comp;
+#pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                const int jj0 = n * 8 + lane * 2;
+                const int j0 = base + jj0;
+                if (j0 < n_eff) out_row[j0] = j0 < nv_tok ? (part[tok * kTcRows + jj0] + s_even[n]) : -INFINITY;
+                const int j1 = j0 + 1;
+                if (j1 < n_eff) out_row[j1] = j1 < nv_tok ? (part[tok * kTcRows + jj0 + 1] + s_odd[n]) : -INFINITY;
+            }
+        }
+    }
+}
+
+// Level-2 (or single-token full when cand_ids == nullptr) tensor-core scorer: scores token blockIdx.y's visible or
+// candidate rows into scores[t * n_comp + 0..n_cand), bitwise identical to idx_score_tc_ada_kernel.
+constexpr size_t kL2AdaSmem = (size_t) kIdxHeads * kIdxDim * 2 + (size_t) kTcRows * kIdxDim * 2 + (size_t) kTcRows * 4;
+
+__global__ void __launch_bounds__(kL2Threads, 4) idx_score_l2_tc_ada_kernel(
+    const float* __restrict__ iq, const float* __restrict__ iw, const int32_t* __restrict__ pos,
+    const uint8_t* __restrict__ ik, int n_comp, int ratio, int block_size,
+    const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n, float w_scale,
+    float* __restrict__ scores) {
+    extern __shared__ __align__(128) unsigned char l2_ada_smem[];
+    uint16_t* As = reinterpret_cast<uint16_t*>(l2_ada_smem);
+    uint16_t* Bs = As + (size_t) kIdxHeads * kIdxDim;
+    float* part = reinterpret_cast<float*>(Bs + (size_t) kTcRows * kIdxDim);
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int r8 = lane & 7;
+    const int id = lane >> 3;
+    const int half = warp & 1;
+    const int n_half = warp >> 1;  // 0: keys 0..31, 1: keys 32..63
+    const int t = blockIdx.y;
+
+    const int nv = min(n_comp, (pos[t] + 1) / ratio);
+    const int n_blk = (n_comp + block_size - 1) / block_size;
+    const int cn = cand_ids ? cand_n[t] : n_blk;
+    const bool all_blks = !cand_ids || cn >= n_blk;
+    const int n_cand = all_blks ? nv : (cn * block_size);
+    if (blockIdx.x * kTcRows >= n_cand) return;
+
+    const int32_t* cids = cand_ids ? cand_ids + (size_t) t * kMaxCandBlocks : nullptr;
+    for (int i = tid; i < kIdxHeads * (kIdxDim / 8); i += kL2Threads) {
+        const int r = i >> 4, col8 = i & 15;
+        const float* qp = iq + ((size_t) t * kIdxHeads + r) * kIdxDim + (col8 << 3);
+        const float4 f0 = *reinterpret_cast<const float4*>(qp);
+        const float4 f1 = *reinterpret_cast<const float4*>(qp + 4);
+        const float kv[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
+        *reinterpret_cast<uint4*>(As + swiz_idx128(r, col8)) = f8_to_bf16x8(kv);
+    }
+    const float w0 = iw[t * kIdxHeads + half * 16 + (lane >> 2)] * w_scale;
+    const float w1 = iw[t * kIdxHeads + half * 16 + (lane >> 2) + 8] * w_scale;
+    __syncthreads();
+
+    float* out_row = scores + (size_t) t * n_comp;
+
+    for (int base = blockIdx.x * kTcRows; base < n_cand; base += gridDim.x * kTcRows) {
+        for (int i = tid; i < kTcRows * (kIdxDim / 8); i += kL2Threads) {
+            const int r = i >> 4, col8 = i & 15, ci = base + r;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (ci < n_cand) {
+                const int j = all_blks ? ci : (cids[ci / block_size] * block_size + (ci % block_size));
+                if (j >= 0 && j < nv) {
+                    const uint8_t* row = ik + (size_t) j * kIdxRowBytes;
+                    const uint32_t sw = *reinterpret_cast<const uint32_t*>(row + kIdxDim / 2);
+                    v = fp4p8_to_bf16x8(reinterpret_cast<const uint32_t*>(row)[col8], (sw >> (8 * (col8 >> 2))) & 0xffu);
+                }
+            }
+            *reinterpret_cast<uint4*>(Bs + swiz_idx128(r, col8)) = v;
+        }
+        __syncthreads();
+
+        float acc[4][4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+
+        const int m_base = half * 16;
+        const int n_base = n_half * 32;
+#pragma unroll
+        for (int k0 = 0; k0 < kIdxDim; k0 += 16) {
+            uint32_t a[4];
+            ldsm4_u16(a, As + swiz_idx128(m_base + (id & 1) * 8 + r8, (k0 >> 3) + (id >> 1)));
+#pragma unroll
+            for (int nb = 0; nb < 2; ++nb) {
+                uint32_t b[4];
+                ldsm4_u16(b, Bs + swiz_idx128(n_base + nb * 16 + (id >> 1) * 8 + r8, (k0 >> 3) + (id & 1)));
+                mma16816_bf16(acc[2 * nb], a, b[0], b[1]);
+                mma16816_bf16(acc[2 * nb + 1], a, b[2], b[3]);
+            }
+        }
+
+        float s_even[4], s_odd[4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            float se = fmaxf(acc[n][0], 0.f) * w0 + fmaxf(acc[n][2], 0.f) * w1;
+            float so = fmaxf(acc[n][1], 0.f) * w0 + fmaxf(acc[n][3], 0.f) * w1;
+            se += __shfl_xor_sync(0xffffffffu, se, 16);
+            so += __shfl_xor_sync(0xffffffffu, so, 16);
+            se += __shfl_xor_sync(0xffffffffu, se, 8);
+            so += __shfl_xor_sync(0xffffffffu, so, 8);
+            se += __shfl_xor_sync(0xffffffffu, se, 4);
+            so += __shfl_xor_sync(0xffffffffu, so, 4);
+            s_even[n] = se;
+            s_odd[n] = so;
+        }
+        if (half == 0 && lane < 4) {
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                part[n_base + n * 8 + lane * 2] = s_even[n];
+                part[n_base + n * 8 + lane * 2 + 1] = s_odd[n];
+            }
+        }
+        __syncthreads();
+        if (half == 1 && lane < 4) {
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const int jj0 = n_base + n * 8 + lane * 2;
+                const int ci0 = base + jj0;
+                if (ci0 < n_cand) {
+                    const int j0 = all_blks ? ci0 : (cids[ci0 / block_size] * block_size + (ci0 % block_size));
+                    out_row[ci0] = (j0 >= 0 && j0 < nv) ? (part[jj0] + s_even[n]) : -INFINITY;
+                }
+                const int ci1 = ci0 + 1;
+                if (ci1 < n_cand) {
+                    const int j1 = all_blks ? ci1 : (cids[ci1 / block_size] * block_size + (ci1 % block_size));
+                    out_row[ci1] = (j1 >= 0 && j1 < nv) ? (part[jj0 + 1] + s_odd[n]) : -INFINITY;
+                }
+            }
+        }
+    }
 }
 
 // Best score per block, plus 1e30 on the block holding the newest visible row.
@@ -1746,12 +2041,63 @@ int device_sms() {
     return 128;
 }
 
+// Whether the current device runs the MXFP4 indexer kernels (the block-scaled MMA, compute capability 10.0 or up, in a
+// build with code for it). Otherwise the _ada kernels compute the same products in bf16.
+bool mxfp4_scores() {
+#ifdef BASALT_ARCH_BELOW_SM90
+    return false;
+#else
+    static std::atomic<signed char> known[64];   // per device: 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    signed char k = known[dev].load(std::memory_order_acquire);
+    if (k == 0) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return true;
+        }
+        k = major >= 10 ? 2 : 1;
+        known[dev].store(k, std::memory_order_release);
+    }
+    return k == 2;
+#endif
+}
+
 template <int kTok>
 void launch_idx_score_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
                          const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores) {
+    if (!mxfp4_scores()) {
+        constexpr size_t kAdaSmem = tc_ada_smem_bytes<kTok>();
+        if constexpr (kAdaSmem > 49152) {
+            static std::atomic<bool> attr[64];
+            int dev = 0;
+            cudaGetDevice(&dev);
+            if (dev < 0 || dev >= 64 || !attr[dev].load(std::memory_order_acquire)) {
+                cudaFuncSetAttribute(idx_score_tc_ada_kernel<kTok>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kAdaSmem);
+                if (dev >= 0 && dev < 64) attr[dev].store(true, std::memory_order_release);
+            }
+        }
+        idx_score_tc_ada_kernel<kTok><<<g, kTok * 64, kAdaSmem, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores);
+        return;
+    }
     constexpr size_t kSmem = tc_smem_bytes<kTok>();
     static_assert(kSmem <= 49152, "MXFP4 indexer smem fits in default 48 KB dynamic shared memory");
     idx_score_tc_kernel<kTok><<<g, kTok * 64, kSmem, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores);
+}
+
+void launch_idx_score_l2_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* pos,
+                            const uint8_t* ik, int n_comp, int ratio, int block_size, const int32_t* cand_ids,
+                            const int32_t* cand_n, float w_scale, float* scores) {
+    if (!mxfp4_scores())
+        idx_score_l2_tc_ada_kernel<<<g, kL2Threads, kL2AdaSmem, s>>>(iq, iw, pos, ik, n_comp, ratio, block_size, cand_ids,
+                                                                     cand_n, w_scale, scores);
+    else
+        idx_score_l2_tc_kernel<<<g, kL2Threads, kL2Smem, s>>>(iq, iw, pos, ik, n_comp, ratio, block_size, cand_ids, cand_n,
+                                                             w_scale, scores);
 }
 
 void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
@@ -1760,7 +2106,7 @@ void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const
     const int n_tiles = (max_cand + kTcRows - 1) / kTcRows;
     const int target = std::max(kL2Blocks, (6 * device_sms()) / n_tokens);
     const dim3 g(std::max(1, std::min(n_tiles, target)), n_tokens);
-    idx_score_l2_tc_kernel<<<g, kL2Threads, kL2Smem, s>>>(
+    launch_idx_score_l2_tc(g, s,
         iq, iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, a.cand_ids, a.cand_n, w_scale, scores);
     check_launch("idx_score_l2_tc");
     topk_l2_kernel<<<n_tokens, kTopkThreads, 0, s>>>(
@@ -1976,7 +2322,7 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
         const int sms = device_sms();
         if (n_tokens == 1) {
             const dim3 g(std::max(1, std::min(n_tiles, 6 * sms)), 1);
-            idx_score_l2_tc_kernel<<<g, kL2Threads, kL2Smem, s>>>(
+            launch_idx_score_l2_tc(g, s,
                 w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, nullptr, nullptr, w_scale, w.scores);
         } else if (n_tokens == 2) {
             const dim3 g(std::max(1, std::min(n_tiles, 6 * sms)), 1);
