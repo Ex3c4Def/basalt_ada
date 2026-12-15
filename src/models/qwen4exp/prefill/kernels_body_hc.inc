@@ -223,10 +223,20 @@ __device__ __forceinline__ void uq_mma(int (&d)[4], const uint32_t (&a)[4], uint
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 __device__ __forceinline__ void uq_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    // Below 10.0 the plain E4M3 MMA sums with too few bits: the codes as FP16 (exact), the k32 product as two k16
+    // products into the FP32 accumulators, matching slots in A and B (fp8_tma/common.cuh's mma_fp8_e4m3)
+    using basalt::kernels::mxmma::e4m3x2_half2;
+    const uint32_t lo[4] = {e4m3x2_half2(a[0]), e4m3x2_half2(a[1]), e4m3x2_half2(a[0] >> 16), e4m3x2_half2(a[1] >> 16)};
+    const uint32_t hi[4] = {e4m3x2_half2(a[2]), e4m3x2_half2(a[3]), e4m3x2_half2(a[2] >> 16), e4m3x2_half2(a[3] >> 16)};
+    basalt::kernels::mxmma::mma_f16_k16(d, lo, e4m3x2_half2(b0), e4m3x2_half2(b0 >> 16), d);
+    basalt::kernels::mxmma::mma_f16_k16(d, hi, e4m3x2_half2(b1), e4m3x2_half2(b1 >> 16), d);
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 // The weight row staged as column g (0..31) of a block's tile: a warp's 16 columns are its two 8-column MMA tiles, and
 // tile db column c holds d = 4 (c / 2) + 2 db + c % 2, so the lane that owns columns 2 q, 2 q + 1 of both tiles holds

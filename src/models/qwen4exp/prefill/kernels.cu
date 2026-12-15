@@ -24,6 +24,7 @@
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
+#include "../../../kernels/cuda/mx_mma.cuh"   // below 10.0: gr_up_mix_q_kernel<true>'s E4M3 codes as exact FP16 pairs
 
 namespace basalt::prefill {
 using models::qwen4exp::kFlash;
