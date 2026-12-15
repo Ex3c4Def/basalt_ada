@@ -124,6 +124,12 @@ struct PrefillFusedRefusalTest {
                     {"MXFP8", [](Prefill::Run::Chunk::Experts& x) { return x.mx8_flat(); }},
                 };
                 for (const Path& path : paths) {
+                    // the flat NVFP4 path quantizes on the FP4 tensor cores' kernels (prefill_fp4, compute capability
+                    // 12.x alone) before its tables; the engine takes it only where fp4_tensor_cores() holds
+                    if (&path == &paths[1] && !detail::fp4_tensor_cores()) {
+                        std::printf("%s: skipped, no FP4 tensor cores on this card\n", path.name);
+                        continue;
+                    }
                     err.clear();
                     const bool got = path.call(e);
                     if (got || err != want) {
