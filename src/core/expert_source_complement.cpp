@@ -119,12 +119,21 @@ bool FileExpertSource::plan_cache_complement(
     if (budget_bytes == 0 && pin && rank != nullptr && !rank->empty()) {
         // A page-locked complement is bounded by what the machine will really pin, budget or not: free RAM is not
         // that bound, and an oversized pin leaves the allocations that follow to fail.  The complement takes at
-        // most 45% of total RAM, which stays under the page-lock ceiling on every platform.
+        // most 45% of total RAM, which stays under the page-lock ceiling on every platform.  With one card under a
+        // driver that reports its budget (host_pin_one_card), what the allocation will pin is that bound: the 45%
+        // share was met by a second card's streams created after the pin.
         uint64_t physical = 0;
         if (available_memory_bytes(physical, pin)) {
             uint64_t room = ram_tier_room(physical, headroom_bytes, pin);
             const uint64_t total = basalt::platform::total_physical_memory();
-            room = detail::pinned_arena_roof(room, total);
+            uint64_t driver_room = 0;
+            if (host_pin_one_card() && host_vmm_pin_room(driver_room)) {
+                room = std::min(room, driver_room);
+                basalt::log::info("basalt", "FileExpertSource: one card: the page-locked complement is bounded by the "
+                                     "driver's pin budget, %.2f GiB", (double) room / 1073741824.0);
+            } else {
+                room = detail::pinned_arena_roof(room, total);
+            }
             budget_bytes = room;
             synthesized_budget = true;
             budget_physical = physical;

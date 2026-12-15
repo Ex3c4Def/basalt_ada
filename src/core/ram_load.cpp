@@ -112,12 +112,21 @@ bool host_pin_budget(uint64_t& limit, std::string& why) {
     return query_host_pin_budget(limit, why, /*current_only=*/false);
 }
 
+bool host_pin_one_card() {
+    if constexpr (!platform::kBoundHostRegistration || !platform::kPreferHostVmm) return false;
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return count == 1;
+}
+
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why) {
     const bool known = query_host_pin_budget(limit, why, /*current_only=*/true);
     if constexpr (platform::kBoundHostRegistration) {
-        // WDDM caps shared system-memory commit at 50% of physical RAM even when DXGI Budget reports higher.
+        // WDDM caps shared system-memory commit at 50% of physical RAM even when DXGI Budget reports higher.  That
+        // ceiling was met with several cards: with one card a reported budget is the bound (host_pin_one_card), and a
+        // cap below it leaves the last pieces pageable, copied synchronously.
         const uint64_t half_ram = platform::total_physical_memory() / 2;
-        if (half_ram > 0 && (!known || half_ram < limit)) {
+        if (half_ram > 0 && (!known || (half_ram < limit && !host_pin_one_card()))) {
             limit = half_ram;
             if (why.empty()) why = "WDDM 50% physical RAM shared-memory cap";
         }
@@ -343,7 +352,33 @@ std::mutex g_host_vmm_mu;
 uint64_t g_host_vmm_pinned = 0;
 uint64_t g_host_vmm_initial_budget = 0;
 bool g_host_vmm_budget_known = false;
+constexpr uint64_t kWddmSafety = 3072ull << 20;   // 3 GiB headroom for runtime/display/graphs
+
+// The budget less the headroom (no bound when the budget is unknown).
+uint64_t host_vmm_safe(bool known, uint64_t budget) {
+    return known ? (budget > kWddmSafety ? budget - kWddmSafety : 0) : ~uint64_t(0);
+}
+
+// What the host-VMM path still pins (g_host_vmm_mu held): `cur_safe`, and no more than the budget of the first piece
+// less what was pinned since.
+uint64_t host_vmm_remaining(uint64_t cur_safe) {
+    if (g_host_vmm_pinned == 0 || !g_host_vmm_budget_known) return cur_safe;
+    const uint64_t tracked =
+        g_host_vmm_initial_budget > g_host_vmm_pinned ? g_host_vmm_initial_budget - g_host_vmm_pinned : 0;
+    return std::min(cur_safe, tracked);
+}
 }  // namespace
+
+bool host_vmm_pin_room(uint64_t& room) {
+    room = 0;
+    if constexpr (!platform::kPreferHostVmm) return false;
+    std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+    uint64_t budget = 0;
+    std::string why;
+    if (!host_vmm_pin_budget(budget, why)) return false;
+    room = host_vmm_remaining(host_vmm_safe(true, budget));
+    return true;
+}
 
 RamAllocation::~RamAllocation() { reset(); }
 
@@ -369,18 +404,12 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
             uint64_t budget = 0;
             std::string why;
             const bool known = host_vmm_pin_budget(budget, why);
-            constexpr uint64_t kWddmSafety = 3072ull << 20;   // 3 GiB headroom for runtime/display/graphs
-            const uint64_t cur_safe = known ? (budget > kWddmSafety ? budget - kWddmSafety : 0) : ~uint64_t(0);
+            const uint64_t cur_safe = host_vmm_safe(known, budget);
             if (g_host_vmm_pinned == 0) {
                 g_host_vmm_budget_known = known;
                 g_host_vmm_initial_budget = cur_safe;
             }
-            uint64_t remaining = cur_safe;
-            if (g_host_vmm_budget_known) {
-                const uint64_t tracked =
-                    g_host_vmm_initial_budget > g_host_vmm_pinned ? g_host_vmm_initial_budget - g_host_vmm_pinned : 0;
-                remaining = std::min(remaining, tracked);
-            }
+            const uint64_t remaining = host_vmm_remaining(cur_safe);
             // Track cumulative host-VMM allocations against the WDDM cap so multi-layer loops cannot
             // overshoot shared-memory commit when DXGI CurrentUsage lags allocation.
             if (!known || bytes <= remaining) {

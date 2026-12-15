@@ -80,8 +80,14 @@ const uint8_t* held_ram_device(const void* base);
 /// Remaining portable-registration allowance across the visible adapters. A known exhausted budget is true/0.
 bool host_pin_budget(uint64_t& limit, std::string& why);
 /// Current-device DXGI non-local pin budget for host VMM allocations (`cuMemCreate(HOST)`), capped at WDDM's
-/// 50% physical-RAM shared-memory commit ceiling.
+/// 50% physical-RAM shared-memory commit ceiling unless host_pin_one_card() and DXGI reports a budget.
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why);
+/// A driver that bounds page-locked memory itself (WDDM, pinned through host VMM) with one visible card: its reported
+/// budget bounds a pin there, not the shares of total RAM that were met with several cards.
+bool host_pin_one_card();
+/// What RamAllocation::allocate would still pin through host VMM now: the current card's budget less its headroom
+/// and what was pinned since the first piece.  False where host VMM is not used.
+bool host_vmm_pin_room(uint64_t& room);
 /// Page-aligned cuts at whole-object boundaries; no object may span two registrations.
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target);
 const uint8_t* ram_pin_alias(const std::vector<uint64_t>& starts, const std::vector<const uint8_t*>& devices, uint64_t off);

@@ -290,9 +290,9 @@ the fallback so the trap is never launched.
   MMAs below 10.0), `basalt doctor` (serve runs it first) takes an 8.9 card. Off on 8.9: the wide-window hc8 read.
 - CPU 180/180, GPU 233 with the 6 known fails and `kv_arena_test` / `elastic_array_test` (WDDM counts a VMM page when
   its access is set, not when created); SASS of 107 files upstream's; Flash-Next identical at fp16 and int8 K/V.
-- A/B, 450 W, DDR5-4800, Firefox idle: decode -1.2 % (pairs -1.8 / -0.6), 16K level, 64K -7.9 % (second read -3.7 %),
-  kernels equal: 740393c34 pins host RAM up to half the RAM less 3 GiB, so 3.1 GB of RAM experts stay pageable and
-  the refill after a long read copies them at 6.5 GB/s, blocking (Windows, not 8.9).
+- A/B, 450 W, DDR5-4800, Firefox idle: decode -1.2 % (pairs -1.8 / -0.6), 16K level, 64K -7.9 %: 85e7f988d's 45 % roof
+  pins 56.6 of the 62.7 GiB the experts and the lend region take, the rest refills pageable. One card on Windows: the
+  pin is bounded by the driver's budget (past 740393c34's half-RAM cap too), 64K level (6529 / 6508 vs 6557 / 6519).
 
 ## When a new build fails on the card
 An illegal-instruction or launch failure means a `__trap()` stub was launched: rerun with `CUDA_LAUNCH_BLOCKING=1`
