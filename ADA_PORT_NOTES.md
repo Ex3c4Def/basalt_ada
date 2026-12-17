@@ -275,24 +275,23 @@ the fallback so the trap is never launched.
   lends expert slots to its buffers and refills them before the first token (CLI 4.19 GiB, 173 ms): 64K beats 16K.
 - 64 slots took 3.9 GiB of the experts' room (the first row); `max-running` defaults to 1 since 0.7.2.
 
-## Upstream 0.7.2+189: Qwen4-35B-A3B MXFP8, the DMTP drafter, no staged share (merged 2026-12-15)
-- #1248 removed the staged share (and the fork's `--exp solo_stage`). New 8.9 paths: DeepSeek's indexer on bf16 MMAs
-  below 10.0 (2b837c9f: MXFP4 MMA), dense_sk_q8 from 8.0 (was a trap), the int8 GEMM's BF16 store, fp4_cvt.cuh's E2M1.
-- CPU 165/166 (`community_row_fix_test`: WinError 206), GPU 228, 17 skip, the 6 known fails; SASS of 64 files upstream's.
-  Flash-Next: conv / prose other texts from 27e02db1's int8 Q8_0 prompt projections (identical with that route off).
-  A/B, relaxed DDR5-4800: decode level (-2.0 / +4.4 % a pair), 16K +8.5 %, 64K +2.7 %, 0.4 GiB fewer experts on the
-  card; `q80p_screen_kernel` (c2ee76e0) spills on 8.9 at 5-8 columns.
+## Upstream 0.7.2+189 and 0.7.3+573: MXFP8 pack, DMTP drafter, KV floor, peer copies (merged 2026-12-15)
+- #1248 removed the staged share (and `--exp solo_stage`). New 8.9 paths: DeepSeek's indexer on bf16 MMAs below 10.0
+  (2b837c9f: MXFP4 MMA), dense_sk_q8 from 8.0, the int8 GEMM's BF16 store, fp4_cvt.cuh's E2M1, the i8p bit-plane head
+  (`gemm_ada_kernel` decodes the planes), the FP8 prompt hc up mix (two k16 FP16 MMAs below 10.0), `basalt doctor` on
+  an 8.9 card. Off on 8.9: the wide-window hc8 read. 0.7.3 made the .cu files .cuh parts of one module: the fork's 8.9
+  code sits in the part holding its types; `GP_NO_CLUSTER` / `INK_NO_CLUSTER` precede the parts' includes.
+- 0.7.2: Flash-Next conv / prose other texts from 27e02db1's int8 Q8_0 prompt projections; `q80p_screen_kernel`
+  (c2ee76e0) spills on 8.9 at 5-8 columns. 0.7.3: `kv_arena_test` / `elastic_array_test` fail (WDDM counts a VMM page
+  when its access is set); 64K -7.9 % from 85e7f988d's 45 % roof on the pinned complement (56.6 of 62.7 GiB); on one
+  card on Windows the driver's budget now bounds the pin (past 740393c34's half-RAM cap too), 64K level.
 
-## Upstream 0.7.3+573: peer expert copies, the KV floor, files split by role (merged 2026-12-15)
-- The .cu files became .cuh parts of one module: the fork's 8.9 code moved to the part holding its types (q8p_ada:
-  native_mmvq_planes.cuh); `GP_NO_CLUSTER` / `INK_NO_CLUSTER` precede the parts' includes. The build makes `.venv`.
-- New 8.9 gaps: the i8p bit-plane head (`gemm_ada_kernel` decodes the planes), the FP8 prompt hc up mix (two k16 FP16
-  MMAs below 10.0), `basalt doctor` (serve runs it first) takes an 8.9 card. Off on 8.9: the wide-window hc8 read.
-- CPU 180/180, GPU 233 with the 6 known fails and `kv_arena_test` / `elastic_array_test` (WDDM counts a VMM page when
-  its access is set, not when created); SASS of 107 files upstream's; Flash-Next identical at fp16 and int8 K/V.
-- A/B, 450 W, DDR5-4800, Firefox idle: decode -1.2 % (pairs -1.8 / -0.6), 16K level, 64K -7.9 %: 85e7f988d's 45 % roof
-  pins 56.6 of the 62.7 GiB the experts and the lend region take, the rest refills pageable. One card on Windows: the
-  pin is bounded by the driver's budget (past 740393c34's half-RAM cap too), 64K level (6529 / 6508 vs 6557 / 6519).
+## Upstream 0.8.0+149: packs in parts, native DeepSeek packs, per-device sm_90 gates (merged 2026-12-17)
+- Upstream picks the sm_90 stream kernels per card (`sm90_usable`, as the fork's `stream_ok()` did) and gated
+  dense_sk_q8 at 9.0 (8.0 again: its MMAs are 8.0's); the fork's 8.9 NVFP4 tiles launch through `launch_tile`.
+  The derived 45 % pin roof is WDDM-only; one card still pins up to the driver's budget.
+- CPU 186/186, GPU 234 with the 8 known fails; SASS of 106 files upstream's; Flash-Next identical at fp16 and int8.
+  A/B, 450 W, DDR5-4800, Firefox idle: decode 180.7 / 180.5 tok/s, 16K and 64K level (-0.1 %).
 
 ## When a new build fails on the card
 An illegal-instruction or launch failure means a `__trap()` stub was launched: rerun with `CUDA_LAUNCH_BLOCKING=1`
