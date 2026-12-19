@@ -30,6 +30,7 @@
 // logits sorted in the selection order (`sampler_wide_keys_kernel`, a radix sort), then `sampler_wide_tail_kernel`,
 // the same arithmetic over the sorted list.
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/tma_device.hpp"
 #include "basalt/core/diag.hpp"
 #include "philox.cuh"
 
@@ -116,6 +117,15 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
                             void* stream) {
     if (n_tokens <= 0 || n_vocab <= 0) return true;
     if (n_tokens > 65535) return false;
+    if (!tma_device()) {   // no thread-block clusters: one block a row, the same bits
+        sampler_greedy_top_prob_flat_kernel<<<(unsigned) n_tokens, kAmThreads, 0, (cudaStream_t) stream>>>(logits, n_vocab, map,
+                                                                                                           out, probs);
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+            basalt::log::error("basalt", "sample_greedy_top_prob launch: %s", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return true;
+    }
     // per device, as in sample_greedy_cluster: 1 runs here, 2 does not
     static int ok[64] = {};
     int dev = 0;
@@ -221,6 +231,10 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
             !stream_capturing(stream))
             // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
             scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax, &done);
+        if ((p.row_seeds != nullptr || p.row_counters != nullptr) && !(k > kSelMax || split == 3)) {
+            basalt::log::error("basalt", "sample_tokens: row_seeds and row_counters are for the wide path (a list longer than %d)", kSelMax);
+            std::exit(1);
+        }
         const dim3 grid((unsigned) n_blocks, (unsigned) n_tokens);
         if (k > kSelMax || split == 3) {
             sample_wide(logits, n_tokens, n_vocab, history, history_len, p, k, out, query, n_query, qprob, stream);

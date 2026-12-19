@@ -142,7 +142,7 @@ class RawRoutes:
         def pieces():
             text = []
             for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
-                                            live=self.live):
+                                            live=self.live, pin_session=self._pin_session()):
                 if kind == "piece":
                     text.append(x)
                     yield x, None
@@ -240,7 +240,7 @@ class RawRoutes:
         def collect():
             text, done = [], None
             for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel,
-                                            session=self._session_id(req), live=self.live):
+                                            session=self._session_id(req), live=self.live, pin_session=self._pin_session()):
                 if kind == "piece":
                     text.append(x)
                 elif kind == "done":
@@ -253,7 +253,7 @@ class RawRoutes:
         self._sse()
         try:
             for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel,
-                                            session=self._session_id(req), live=self.live):
+                                            session=self._session_id(req), live=self.live, pin_session=self._pin_session()):
                 if kind == "piece":
                     pieces.append(x)
                     self.wfile.write(b"data: " + json.dumps({"token": x}).encode() + b"\n\n")
@@ -305,5 +305,5 @@ class RawRoutes:
             self._take_turn()
             count = self.svc.count_media_tokens(messages, tools, kw, force, self._image_access(), media)
         else:
-            count = len(self.svc.encode_prompt(messages, tools, kw))
+            count = len(self.svc.encode_prompt(messages, tools, kw, force=force))
         self._json(200, {"input_tokens": count})

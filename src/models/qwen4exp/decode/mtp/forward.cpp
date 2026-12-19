@@ -10,24 +10,28 @@ namespace basalt::core {
 using namespace mtp_detail;
 
 namespace {
-
-// The round and chain graphs run independent branches on a second stream (the embedding beside the hidden input,
-// K/V beside Q, the shared expert beside the routed ones, the next step's hidden input beside the head); the same
-// kernels on the same inputs, so the same bits.
-constexpr bool dec_draft_par() { return true; }
-// Every hyper-connection read of those graphs (and the MLP read's router) as the one-kernel read, whose bits are
-// fused_gr_read_multi's.
 bool dec_draft_ada() {   // `--exp hc_fused_ada=0` keeps the three-kernel reads on 8.9
     static const bool on = !basalt::kernels::hc_fused_supported() && basalt::kernels::hc_fused_ada_supported() &&
                            basalt::models::qwen4exp::shape_is_flash() && basalt::core::exp_flag("hc_fused_ada", 1) != 0;
     return on;
 }
-bool dec_draft_hcf() {
+}  // namespace
+
+// Every hyper-connection read of the round and chain graphs (and the MLP read's router) as the one-kernel read, whose
+// bits are fused_gr_read_multi's.
+bool mtp_detail::dec_draft_hcf() {
     // the fused read is built for Flash-Next's widths
     static const bool on =
         (basalt::kernels::hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash()) || dec_draft_ada();
     return on;
 }
+
+namespace {
+
+// The round and chain graphs run independent branches on a second stream (the embedding beside the hidden input,
+// K/V beside Q, the shared expert beside the routed ones, the next step's hidden input beside the head); the same
+// kernels on the same inputs, so the same bits.
+constexpr bool dec_draft_par() { return true; }
 void draft_hc_read(const basalt::kernels::HcFusedArgs& a, void* stream) {
     if (dec_draft_ada()) basalt::kernels::hc_fused_ada_read(a, stream);
     else basalt::kernels::hc_fused_read(a, stream);

@@ -213,11 +213,7 @@ bool gpu_main_supported(const GpuCard& c) {
 // peer card of any other pre-Ada arch, or one whose option is off, is rejected here rather than failing later with
 // 'no kernel image' at the first peer launch.
 bool gpu_peer_supported(const GpuCard& c) {
-    if (gpu_main_supported(c)) return true;
-#if defined(BASALT_PEER_AMPERE)
-    if (c.cc_major == 8 && (c.cc_minor == 6 || c.cc_minor == 0)) return true;
-#endif
-    return false;
+    return gpu_main_supported(c) || core::cuda_cc_peer_compiled(c.cc_major, c.cc_minor);
 }
 
 std::string gpu_label(const std::vector<GpuCard>& visible, int index) {
@@ -328,6 +324,8 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
         const int takes[3] = {m.peer, m.split, m.tensor};
         for (int i = 0; i < 3; ++i)
             if (takes[i] > 0) runs += (runs.empty() ? "" : " or ") + std::string(names[i]);
+        // a model that takes no second card runs on one card only
+        if (runs.empty()) return head + " does not run it; it runs on one card";
         return head + " does not run it" + (c.mode == GpuMode::Tensor ? " (not built)" : "") + "; it runs " + runs;
     }
     if ((int) c.cards.size() > most)

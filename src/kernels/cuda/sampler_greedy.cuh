@@ -114,14 +114,12 @@ constexpr int kAmThreads = 1024;
 #else
 #define AM_CLUSTER 0     // older targets: a trap, never launched (sample_greedy_cluster checks)
 #endif
-#if AM_CLUSTER
 __device__ __forceinline__ void am_take(float s, int v, float& bv, int& best) {
     if (s > bv) { bv = s; best = v; }
 }
 __device__ __forceinline__ void am_merge(float ov, int oi, float& bv, int& best) {
     if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
 }
-#endif
 // grid (kAmCtas, n_tokens), cluster (kAmCtas, 1, 1), kAmThreads threads
 __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(const float* __restrict__ logits,
                                                                             int n_vocab, int* __restrict__ out) {
@@ -255,6 +253,64 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
         for (int w = 0; w < (int) (blockDim.x >> 5); ++w) tot += part[w];
         probs[blockIdx.y] = 1.0f / tot;
         out[blockIdx.y] = map != nullptr ? map[id] : id;
+    }
+#else
+    (void) logits; (void) n_vocab; (void) map; (void) out; (void) probs;
+    __trap();
+#endif
+}
+
+/// The same three outputs from one block a row, where there are no thread-block clusters: the argmax is a function of the
+/// row alone and the probability's sums are CTA 0's, so every output is bitwise the cluster's.  grid (n_tokens),
+/// kAmThreads threads.
+__global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_flat_kernel(const float* __restrict__ logits,
+                                                                                  int n_vocab,
+                                                                                  const int32_t* __restrict__ map,
+                                                                                  int* __restrict__ out,
+                                                                                  float* __restrict__ probs) {
+#if !AM_CLUSTER
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    __shared__ float part[32];
+    __shared__ int pick;
+    const float* l = logits + (size_t) blockIdx.x * n_vocab;
+    float bv = __int_as_float(0xff800000);
+    int best = n_vocab;
+    constexpr int S = kAmThreads;
+    int v = (int) threadIdx.x;
+    for (; v + 3 * S < n_vocab; v += 4 * S) {
+        const float x0 = l[v], x1 = l[v + S], x2 = l[v + 2 * S], x3 = l[v + 3 * S];
+        am_take(x0, v, bv, best);
+        am_take(x1, v + S, bv, best);
+        am_take(x2, v + 2 * S, bv, best);
+        am_take(x3, v + 3 * S, bv, best);
+    }
+    for (; v < n_vocab; v += S) am_take(l[v], v, bv, best);
+    for (int off = 16; off > 0; off >>= 1)
+        am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    if (lane == 0) { sv[warp] = bv; si[warp] = best; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = sv[lane];
+        best = si[lane];
+        for (int off = 16; off > 0; off >>= 1)
+            am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+        if (lane == 0) pick = (best < n_vocab) ? best : 0;
+    }
+    __syncthreads();
+    const int id = pick;
+    const float m = l[id];
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane == 0) part[warp] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < (int) (blockDim.x >> 5); ++w) tot += part[w];
+        probs[blockIdx.x] = 1.0f / tot;
+        out[blockIdx.x] = map != nullptr ? map[id] : id;
     }
 #else
     (void) logits; (void) n_vocab; (void) map; (void) out; (void) probs;

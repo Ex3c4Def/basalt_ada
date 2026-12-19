@@ -533,6 +533,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (!lazy_dev)
             basalt::log::info("basalt verify", "lazy GDN commit off, L2 read-ahead after the MoE grid: compute capability %d.x",
                               major);
+        // the mid chain's kernels for this stage's GDN projection types, loaded here: outside any capture, and only those
+        for (int64_t l = lb_; l < le_; ++l) {
+            if (is_qsa_layer(g, l)) continue;
+            const LayerView v(wt, l);
+            const WeightRef *wqkv = v.get("attn_qkv.weight"), *wg = v.get("attn_gate.weight"), *wout = v.get("ssm_out.weight");
+            if (wqkv != nullptr && wg != nullptr && wout != nullptr && wqkv->native_data && wg->native_data && wout->native_data)
+                basalt::kernels::mid_chain_ready((int) g.n_embd, wqkv->native_type, wg->native_type, wout->native_type);
+        }
     }
     if (!basalt::kernels::gdn_commit_lazy_none(commit_ctl_) ||
         (lazy_dev && cudaStreamCreateWithFlags(&lz_s_, cudaStreamNonBlocking) != cudaSuccess) ||

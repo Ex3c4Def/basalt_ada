@@ -13,7 +13,7 @@ namespace basalt {
 
 /// Whether the comma-separated architecture list `list` ("120,89"; a suffix such as "a" or "-real" after the number is
 /// ignored) holds compute capability major.minor: 120 is 12.0, 89 is 8.9.
-inline bool arch_list_has(const char* list, int major, int minor) {
+inline constexpr bool arch_list_has(const char* list, int major, int minor) {
     const int want = major * 10 + minor;
     for (const char* s = list; *s;) {
         int v = 0;
@@ -33,6 +33,6 @@ inline bool arch_list_has(const char* list, int major, int minor) {
 inline const char* build_archs() { return BASALT_CUDA_ARCHS; }
 
 /// Whether this build holds device code for compute capability major.minor.
-inline bool build_has_arch(int major, int minor) { return arch_list_has(BASALT_CUDA_ARCHS, major, minor); }
+inline constexpr bool build_has_arch(int major, int minor) { return arch_list_has(BASALT_CUDA_ARCHS, major, minor); }
 
 }  // namespace basalt

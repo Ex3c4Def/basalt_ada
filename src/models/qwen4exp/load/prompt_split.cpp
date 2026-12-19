@@ -35,14 +35,14 @@ int split_plan(Context& context) {
             auto st = std::make_unique<PromptStage>();
             st->dev = o.peer_devices[j];
             st->tier_at = j;
-            // the prompt path's kernels are compiled for this build's own architecture only (kv_stream.cu and the
-            // rest of the prefill stack are not in the peer sources of cmake/core_libs.cmake): -DPEER_ADA=ON and
-            // -DPEER_AMPERE=ON widen the expert kernels, not these. An older tier card takes the experts and no
-            // prompt layers, or its first chunk dies on "no kernel image is available for execution on the device".
+            // the prompt path's kernels are compiled for the build's own architectures only (kv_stream.cu and the
+            // rest of the prefill stack are not in the peer sources of cmake/core_libs.cmake): -DPEER_AMPERE=ON
+            // widens the expert kernels, not these. Such a tier card takes the experts and no prompt layers, or its
+            // first chunk dies on "no kernel image is available for execution on the device".
             int ccx = 0, ccy = 0;
             if (cudaDeviceGetAttribute(&ccx, cudaDevAttrComputeCapabilityMajor, st->dev) == cudaSuccess &&
                 cudaDeviceGetAttribute(&ccy, cudaDevAttrComputeCapabilityMinor, st->dev) == cudaSuccess &&
-                !basalt::core::cuda_cc_is_ours(ccx, ccy)) {
+                !basalt::core::cuda_cc_engine_compiled(ccx, ccy)) {
                 off_arch = "CUDA" + std::to_string(st->dev) + " is sm_" + std::to_string(ccx) + std::to_string(ccy) +
                            ", and the prompt path runs on " + basalt::core::cuda_cc_name() + " only";
                 off = off_arch.c_str();
