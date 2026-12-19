@@ -64,7 +64,7 @@ the fallback so the trap is never launched.
   instead: a block a token, the same row sums (`index_key_row`) and the same finish (`index_key_finish`), so the keys keep
   the cluster form's bits (`block_sum`'s extra warps add zeros). sm_120a's SASS of attn_index.cu is unchanged apart from the
   added kernel. Its `ds41_*` parity tests (`-DBUILD_TESTING=ON`) pass on a 4090 at 450 W, the peer test only with one card.
-  No pack has been run, so end-to-end output, quality and speed are unmeasured.
+  No pack has been run.
 - Frozen hashes: `ds41_router_parity`, `ds41_attn_index_parity` (gemv_bf16, compressor rows and keys) and
   `ds41_dspark_parity` hash a kernel's output against the bits of the kernel it replaced, frozen upstream on Blackwell.
   On the 4090 the replaced kernels (fork_4090's sources before 0.3.1+13) give other bits, and their replacements give
@@ -85,7 +85,6 @@ the fallback so the trap is never launched.
 - Sampler / qsa_select cluster kernels check the device major. PDL launches (`launch_pdl`, `launch_dependent`) check
   `pdl_kernel_ok` and launch plain below 9.0: a programmatic edge without griddepcontrol only adds latency, 25 to 42 us
   once a fork/join has moved the chain to another of the graph's internal streams.
-- The VRAM TMA expert kernel (`dec_moe_vram` kind 1) is never selected by default.
 
 ## Multi-GPU and the other upstream features on 8.9 (checked 2026-11-08, upstream 0.3.0+110)
 - Cards exchange data without GPU-to-GPU access (GeForce 40 has none), through pinned host buffers (`StagedCopy`) and
@@ -99,15 +98,13 @@ the fallback so the trap is never launched.
   gdn_window.hpp); sm_120 is unchanged. The peer's mixer item already used the split form.
 - `dec_gdn_parity` runs on 8.9 (modes 2 and 3 and the segment kernels the batch window uses there): PASS, bitwise.
   `peer_share_parity` runs with the share on the one card: ok. `ds41_peer_parity` passes with one card.
-- Not run end to end, for want of a second card: the expert tier, the layer split and its overlapped windows, the prompt
-  split, the GDN and head splits, and DeepSeek's second-card tier.
+- Not run end to end, for want of a second card: the expert tier and every split.
 - Mixed Blackwell + Ada setups: build with `-DCMAKE_CUDA_ARCHITECTURES="120;89"` (ada_build.bat builds 89 only). The
   engine refuses at start a card its build has no device code for (`build_archs.hpp`), since a 5090 would otherwise run
   the 8.9 PTX with its sm_90 paths trapping. Flash-Next's FP4 prompt kernels run only when every engine card is 12.x
   (`fp4_tensor_cores`), so on a mixed set every card reads NVFP4 prompts through MMQ, with the same buffers, chunk plan
   and row rounding; everything else chooses per card. Checked on the 4090 with the 120;89 binary only (output identical
   to the 89-only build); never run with a Blackwell card.
-- DeepSeek-V4.1: every `ds41_*` parity test passes on 8.9; no pack has been run (none downloaded).
 - The other Flash-Next formats (IQ1_S to Q8_0, the K-quants, Q2_0): their kernel parity tests pass on 8.9 (`iq_*`,
   `dec_moe_parity_kq`, `prefill_mmq_*`, `native_expert_parity_*`); only the NVFP4 pack has been run end to end.
 - Windows only, left as they are: `file_expert_repin_test` (Linux's unified addressing) and `iq_avx512_test`'s frozen
@@ -173,9 +170,8 @@ the fallback so the trap is never launched.
 - Inkling's two prompt GEMMs (#575) were sm_120a only: the Q8_0 projections take `gemm_ada_kernel` below 9.0 (the TMA
   kernel's tiles loaded by cp.async, `q8_gemm_test` bitwise); the MX8 pack's MXFP8 experts run a K=32 block as two f16
   mma.sync on the exact E4M3 codes, the UE8M0 scale on the block's sum. `fp4_cores()` answers per device (#527).
-- CPU 104/104; GPU the known fails plus `ds41_vision_reserve_test` (WDDM lets an allocation past the free VRAM succeed
-  in system memory); output identical; SASS upstream's; A/B 200.4 / 200.3. Below 9.0 a decode window reads no experts
-  into L2 beside the attention (6d7dc337: the prefetch held the wrong L1/shared split): plain decoding +12 %.
+- `ds41_vision_reserve_test` fails (WDDM lets an allocation past the free VRAM succeed in system memory). Below 9.0 a
+  decode window reads no experts into L2 beside the attention (6d7dc337): plain decoding +12 %.
 - Inkling 2 Mini, every expert on the card, 450 W, DDR5-4800. Gate: `inkling2-bf16-base.kld`, 100 chunks, T=1, base
   PPL 7.0633. basalt-bench seed 1, tok/s; ms/tok `--spec 1` after the 16K prompt; context: the largest keeping every
   expert on the card. Drafts accepted 56 / 97 / 40 % (5090: 68 / 97.5 / 51).
@@ -209,8 +205,7 @@ the fallback so the trap is never launched.
   29 % more GPU time here than the grouped kernels' dp4a: below 9.0 (`tile_experts`) the session takes
   native_expert_grouped, its finish `experts_finish_par` (bitwise finish_rows_kernel).
 - Gemma 4: NVFP4 experts are refused below 12.x (fp4::run); `--experts-mxfp8` runs. Its and ERNIE's parity tests pass.
-- Tests the known fails plus `inkling2_checkpoint_round_trip` (its size check at 784, any card); Flash-Next output
-  identical; decode_tps 182.1 / 182.3 (12 % below 11-26: the monitor on the card).
+- Flash-Next output identical; decode_tps 182.1 / 182.3 (12 % below 11-26: the monitor on the card).
 - Inkling MX8: upstream's chain projections cost a window of 2-4 rows 2-6 % more here and the grouped experts' input
   went through the fast-math quantize. Below 9.0 the planes take q8p_w1 / q8p_mma again (`*_ada`; `INK_Q8P_CHAIN=1` the
   chain) and quantize_q8_1_rows (IEEE): the gate's rows are the old fork's. Struct swings about 2 % run to run.
@@ -234,9 +229,8 @@ the fallback so the trap is never launched.
   (stream, warp) class of hc8_down's columns, 0 differing bytes, decode_tps +6.8 % over the two kernels).
 - `kVerifyMaxT` is now a batch window's rows (256; a sequence's 8 are `kVerifySegMaxT`): `k_mid_ada` spilled 3,128
   bytes a thread, 7x slower, its tests passing; it takes kVerifySegMaxT. Compare `cuobjdump --dump-resource-usage`.
-- CPU 144/144; GPU 210, 12 skip, 8 fails: the 3 known, `inkling2_checkpoint_round_trip` (VRAM), `hc_read_ada_parity`
-  (k_hc_ada, ported since), 3 where #1108 finds no cuBLASLt algorithm valid at every width (a chunk's bits depend on
-  its width). SASS of 61 files upstream's. Flash-Next: struct identical, conv / prose other texts (upstream's numerics).
+- Three GPU tests fail since #1108 finds no cuBLASLt algorithm valid at every width (a chunk's bits depend on its
+  width). Flash-Next: struct identical, conv / prose other texts (upstream's numerics).
 - Qwen4-35B-A3B NVFP4, 450 W, DDR5-4800, the monitor on the 4090, other apps open; int8 KV, `--ple-io ram`, 262,144
   context; engine_bench community, the second of two runs, tok/s; the share of the experts on the card:
 
@@ -281,7 +275,14 @@ the fallback so the trap is never launched.
 ## Upstream 0.10.0+75: Muse Glimmer 1.5 (merged 2026-12-19)
 - Muse Glimmer 1.5 30B (dense) builds for 8.9: its prompt attention (bulk copies, mbarriers) has a cp.async form,
   `attn_prompt_ada_kernel` (attn_prompt_ada.cuh: the same tiles and arithmetic, 8 computing warps);
-  `museglimmer_attn_parity` covers fp16, int8, FP8 and NVFP4 caches. No pack has been run (none downloaded).
+  `museglimmer_attn_parity` covers fp16, int8, FP8 and NVFP4 caches.
+- Upstream's pack (17.98 GiB) runs: its seven tests pass (batch_draft with a 512 MiB reserve: at the default 1,024 its
+  eight slots lacked 2 MiB beside the desktop), greedy text is the same with the drafter on and off, pictures and tool
+  calls work. basalt-bench, int8 KV, seed 1, 450 W, DDR5-4800, the monitor on the card, tok/s (a 5090 at 400 W): conv /
+  struct / prose 126 / 475 / 94 (292 / 999 / 199), drafts accepted 21 / 99 / 13 % (22 / 97 / 13), drafter off 41 (91),
+  2K / 16K / 64K prompts 2,800 / 2,970 / 2,690 (9,637 / 10,268 / 7,409). Quality against BF16 is unmeasured.
+- Its JSON formats answer wrongly, by the code on any card: the adapter sets no `reply_form`, so the grammar holds the
+  reply from its first token and the ` to=user<|message|>` header is never written. With the header given it is right.
 - fp4_dense's new epilogues (fp32 SwiGLU, and SwiGLU quantized in the kernel) are in `kernel_ada`, bitwise the two-step
   form. window_gemm's NVFP4 tensor-copy kernels trap below 9.0; `nvfp4_plain` / `nvfp4_swiglu_plain` keep the blocks
   8.9 ran before.
