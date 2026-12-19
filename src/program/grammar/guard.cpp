@@ -77,7 +77,7 @@ bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json,
         if (e >= 0 && (size_t) e < n_vocab) is_end_id[(size_t) e] = 1;
     }
     bytes.assign(n_vocab, std::string());
-    out.think_open = out.think_close = out.block_header = out.answer_open = -1;
+    out.think_open = out.think_close = out.block_header = out.answer_open = out.header_end = -1;
     const ReplyForm& form = reply_form();
     const ToolForm& tform = tool_form();
     const bool blocks = !form.header.empty();
@@ -98,6 +98,7 @@ bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json,
                 else if (key == form.think_open) out.think_open = (int32_t) id;
                 else if (key == form.think_close) out.think_close = (int32_t) id;
                 else if (blocks && key == form.answer_open) out.answer_open = (int32_t) id;
+                else if (blocks && key == form.header_end) out.header_end = (int32_t) id;
             }
             if (ty == 5 || ty == 6) continue;   // unused and byte entries never appear as text
             if (ty == 3) {
@@ -128,8 +129,13 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
     const ReplyForm& form = reply_form();
     const bool blocks = !form.header.empty();
     std::vector<int32_t> ends = end_ids;
-    if (blocks && (out.block_header < 0 || out.think_close < 0))   // not this vocabulary's form: no thinking known
-        out.think_open = out.think_close = out.block_header = out.answer_open = -1;
+    const bool text_heads = blocks && !form.header_end.empty();
+    if (blocks && (out.block_header < 0 || out.think_close < 0 || (text_heads && out.header_end < 0)))
+        out.think_open = out.think_close = out.block_header = out.answer_open = out.header_end = -1;   // not this vocabulary's form
+    if (out.header_end >= 0) {
+        out.think_head = form.think_open, out.answer_head = form.answer_open;
+        out.aside_head = form.aside_open, out.call_head = form.call_to;
+    }
     // When the block end is also a literal tool-form delimiter, keep it out of Vocab::end_ids so tool grammars can
     // match it in the trie; Guard gates it directly during block-answer phases.
     if (out.block_header >= 0 && bytes[(size_t) out.think_close].empty() &&
@@ -147,8 +153,8 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     RequestGrammar rg = grammar_from_request(grammar_json, err);
     if (!err.empty()) return false;
     // A reply that may not think, outside a grammar that holds the block structure: the guard only keeps the thinking
-    // block from opening.
-    ban_think_ = (pv_.block_header >= 0 || pv_.think_open >= 0) && !rg.think;
+    // block from opening (a header of text is held only under such a grammar).
+    ban_think_ = (pv_.block_header >= 0 || pv_.think_open >= 0) && pv_.header_end < 0 && !rg.think;
     call_names_ = rg.call_names;
     must_call_ = rg.must_call;
     first_mask_.clear();
@@ -176,6 +182,18 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     allow_think_ = rg.think;
     ban_think_ = ban_think_ && !state_.blocks;   // a grammar of blocks bans thinking through its phases
     state_.phase = state_.blocks ? Phase::between : Phase::answer;
+    if (state_.blocks && pv_.header_end >= 0) {
+        heads_ = {{Head::Holds::answer, pv_.answer_head}};
+        if (allow_think_) heads_.push_back({Head::Holds::thinking, pv_.think_head});
+        if (rg.calls_grammar) {
+            calls_ = GrammarState(rg.calls_grammar);
+            if (!pv_.aside_head.empty()) heads_.push_back({Head::Holds::aside, pv_.aside_head});
+            for (const std::string& name : call_names_) heads_.push_back({Head::Holds::calls, pv_.call_head + name});
+        }
+        enter_open_block(prompt, n_prompt);
+        on_ = true;
+        return true;
+    }
     // generation starts inside a thinking block when the prompt's last think tag opens one (a reply of blocks: after
     // the prompt's last block marker), unless thinking is off: then the grammar holds the reply from its first token
     state_.thinking = false;
@@ -191,6 +209,46 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
                             pv_.think_open >= 0 && !closed_at_end;
     on_ = true;
     return true;
+}
+
+bool Guard::head_open(const State& s, std::string_view start) const {
+    return std::any_of(heads_.begin(), heads_.end(), [&](const Head& h) { return h.fits(s, start); });
+}
+
+bool Guard::enter_block(State& s, std::string_view head) const {
+    const auto h = std::find_if(heads_.begin(), heads_.end(), [&](const Head& x) { return x.text == head && x.fits(s, head); });
+    if (h == heads_.end()) return false;
+    s.head.clear();
+    s.phase = Phase::answer;
+    s.thinking = h->holds == Head::Holds::thinking || h->holds == Head::Holds::aside;   // free text up to the block's end
+    if (h->holds == Head::Holds::aside) s.call_next = true;
+    if (h->holds == Head::Holds::calls) {   // the calls' own grammar holds the rest of the reply
+        s.st = calls_;
+        s.blocks = false;
+    }
+    return true;
+}
+
+// Headers of text: where the prompt's last block leaves the reply. After a prompt with no such block open (text of its
+// own) the grammar holds the reply from its first token, with no blocks.
+void Guard::enter_open_block(const int64_t* prompt, size_t n_prompt) {
+    state_.phase = Phase::answer;
+    size_t i = n_prompt;
+    while (i > 0 && prompt[i - 1] != pv_.block_header) --i;
+    std::string head;
+    for (; i < n_prompt && prompt[i] != pv_.header_end; ++i)
+        if (prompt[i] >= 0 && (size_t) prompt[i] < pv_.vocab->size()) head += pv_.vocab->bytes((int32_t) prompt[i]);
+    if (head.empty()) {
+        state_.blocks = n_prompt > 0 && prompt[n_prompt - 1] == pv_.block_header;
+        if (state_.blocks) state_.phase = Phase::opened;
+    } else if (i == n_prompt) {
+        state_.blocks = head_open(state_, head);
+        if (state_.blocks) state_.phase = Phase::opened, state_.head = std::move(head);
+    } else if (std::find(prompt + i, prompt + n_prompt, (int64_t) pv_.think_close) != prompt + n_prompt) {
+        state_.phase = Phase::between;
+    } else {
+        state_.blocks = enter_block(state_, head) && state_.blocks;
+    }
 }
 
 bool Guard::is_end(int32_t token) const {
@@ -247,6 +305,7 @@ bool Guard::feed_state(State& s, int32_t token) const {
         if (token == pv_.block_header) {   // the next block opened without closing this one
             s.thinking = false;
             s.phase = Phase::opened;
+            s.head.clear();
             return accept_ok();
         }
         return !is_end(token) ? accept_ok() : false;   // the reply does not end before its answer
@@ -255,15 +314,26 @@ bool Guard::feed_state(State& s, int32_t token) const {
         if (s.phase == Phase::between) {
             if (token != pv_.block_header) return false;
             s.phase = Phase::opened;
+            s.head.clear();
             return accept_ok();
         }
         if (s.phase == Phase::done) return is_end(token) ? accept_ok() : false;
+        if (s.phase == Phase::opened && pv_.header_end >= 0) {
+            if (token != pv_.header_end) {
+                if (token < 0 || (size_t) token >= pv_.vocab->size() || pv_.vocab->bytes(token).empty()) return false;
+                const std::string text = s.head + pv_.vocab->bytes(token);
+                if (!head_open(s, text)) return false;
+                s.head = text;
+                return accept_ok();
+            }
+            return enter_block(s, s.head) ? accept_ok() : false;
+        }
         if (s.phase == Phase::opened) {
             if (token == pv_.think_open && allow_think_) { s.thinking = true; return accept_ok(); }
             if (token == pv_.answer_open) { s.phase = Phase::answer; return accept_ok(); }
             // else the answer's first text, or a tool call starting right after the header
         }
-        if (token == pv_.block_header) return false;
+        if (token == pv_.block_header || token == pv_.header_end) return false;
         if (token == pv_.think_close) {
             if (s.st.active() && !s.st.allows_end()) return false;
             s.phase = Phase::done;   // the answer block ended
@@ -494,6 +564,16 @@ bool Guard::mask_bits(const std::vector<float>& user_bias, bool use_cache, const
         mask_bits_.assign(n_words, 0u);
         allow(pv_.block_header);
         bits = mask_bits_.data();
+    } else if (state_.blocks && state_.phase == Phase::opened && pv_.header_end >= 0) {
+        mask_bits_.assign(n_words, 0u);
+        std::vector<int32_t> ids;
+        for (const Head& h : heads_) {
+            if (!h.fits(state_, state_.head)) continue;
+            if (h.text.size() == state_.head.size()) allow(pv_.header_end);
+            pv_.vocab->prefix_matches(std::string_view(h.text).substr(state_.head.size()), ids);
+            for (int32_t id : ids) allow(id);
+        }
+        bits = mask_bits_.data();
     } else if (state_.blocks && state_.phase == Phase::done) {
         mask_bits_.assign(n_words, 0u);
         for (int32_t e : pv_.vocab->end_ids())
@@ -511,6 +591,7 @@ bool Guard::mask_bits(const std::vector<float>& user_bias, bool use_cache, const
         }
         if (state_.blocks) {
             forbid(pv_.block_header);
+            forbid(pv_.header_end);
             if (state_.st.allows_end()) allow(pv_.think_close);
             else forbid(pv_.think_close);
             if (state_.phase == Phase::opened) {   // the grammar's first text, or a block's tag

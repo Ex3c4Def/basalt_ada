@@ -8,6 +8,7 @@
 #include <set>
 #include <stdexcept>
 
+#include "basalt/program/grammar/reply_form.hpp"
 #include "schema_internal.hpp"
 
 namespace basalt::program::grammar {
@@ -922,9 +923,15 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
             }
             collect_names(*tools, out.call_names);
             ToolGrammarOptions opt;
-            opt.answer_schema = schema;
             opt.multiple_calls = parallel_calls(req);
-            gbnf = tool_call_gbnf(tools->dump(), opt, err);
+            if (reply_form().header_end.empty()) {
+                opt.answer_schema = schema;
+                gbnf = tool_call_gbnf(tools->dump(), opt, err);
+            } else {   // the block's header says which of the two it holds
+                const std::string calls = tool_call_gbnf(tools->dump(), opt, err);
+                if (calls.empty() || !(out.calls_grammar = Grammar::parse(calls, err))) return out;
+                gbnf = json_schema_to_gbnf(schema, err);
+            }
         } else {
             gbnf = json_schema_to_gbnf(schema, err);
         }

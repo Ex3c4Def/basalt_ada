@@ -281,8 +281,8 @@ the fallback so the trap is never launched.
   calls work. basalt-bench, int8 KV, seed 1, 450 W, DDR5-4800, the monitor on the card, tok/s (a 5090 at 400 W): conv /
   struct / prose 126 / 475 / 94 (292 / 999 / 199), drafts accepted 21 / 99 / 13 % (22 / 97 / 13), drafter off 41 (91),
   2K / 16K / 64K prompts 2,800 / 2,970 / 2,690 (9,637 / 10,268 / 7,409). Quality against BF16 is unmeasured.
-- Its JSON formats answer wrongly, by the code on any card: the adapter sets no `reply_form`, so the grammar holds the
-  reply from its first token and the ` to=user<|message|>` header is never written. With the header given it is right.
+- Its JSON formats answered wrongly (upstream code, any card): with no `reply_form` the grammar held the reply from its
+  first token, before the ` to=user<|message|>` header. The fork's reply form takes headers of text (`header_end`).
 - fp4_dense's new epilogues (fp32 SwiGLU, and SwiGLU quantized in the kernel) are in `kernel_ada`, bitwise the two-step
   form. window_gemm's NVFP4 tensor-copy kernels trap below 9.0; `nvfp4_plain` / `nvfp4_swiglu_plain` keep the blocks
   8.9 ran before.

@@ -119,6 +119,159 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
         set_tool_form(saved_tf);
         set_reply_form(saved_rf);
     }
+    {   // A reply of messages whose headers are text (<|start|>assistant to=RECIPIENT<|message|>)
+        const ToolForm saved_tf = tool_form();
+        const ReplyForm saved_rf = reply_form();
+        ToolForm tf;
+        tf.call_open = "<calls>\n";
+        tf.call_close = "</calls>";
+        tf.fn_open = "<invoke name=\"";
+        tf.fn_mid = "\">\n";
+        tf.fn_close = "</invoke>\n";
+        tf.param_open = "<parameter name=\"";
+        tf.param_mid_text = tf.param_mid_value = "\">";
+        tf.param_close = "</parameter>\n";
+        tf.text_end = "</parameter>";
+        tf.trigger = "<calls>";
+        tf.call_join = "<|eom|><|start|>assistant to=";
+        tf.call_join_end = "<|message|>";
+        ReplyForm rf;
+        rf.header = "<|start|>";
+        rf.header_end = "<|message|>";
+        rf.think_open = "assistant to=self";
+        rf.answer_open = "assistant to=user";
+        rf.call_to = "assistant to=";
+        rf.aside_open = "assistant to=commentary";
+        rf.think_close = "<|eom|>";
+        set_tool_form(tf);
+        set_reply_form(rf);
+        // ids: 0 { 1 } 2 "a" 3 : 4 1 5 <|start|> 6 <|message|> 7 <|eom|> 8 <|eot|> 9 assistant 10 " to" 11 = 12 self
+        //      13 user 14 hello 15 commentary 16 <calls> 17 "\n" 18 <invoke name=" 19 "> 20 </invoke> 21 </calls>
+        //      22 " to=" 23 " 24 us
+        const char* gv =
+            "{\"{\":0,\"}\":1,\"\\\"a\\\"\":2,\":\":3,\"1\":4,\"<|start|>\":5,\"<|message|>\":6,\"<|eom|>\":7,"
+            "\"<|eot|>\":8,\"assistant\":9,\"\xC4\xA0to\":10,\"=\":11,\"self\":12,\"user\":13,\"hello\":14,"
+            "\"commentary\":15,\"<calls>\":16,\"\xC4\x8A\":17,\"<invoke\xC4\xA0name=\\\"\":18,\"\\\">\":19,"
+            "\"</invoke>\":20,\"</calls>\":21,\"\xC4\xA0to=\":22,\"\\\"\":23,\"us\":24}";
+        const char* gt = "[1,1,1,1,1,3,3,3,3,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]";
+        PackVocab gp;
+        CHECK(vocab_from_pack(gv, gt, 25, {8}, gp, err));
+        CHECK(gp.block_header == 5 && gp.header_end == 6 && gp.think_close == 7);
+        CHECK(gp.think_open == -1 && gp.answer_open == -1);
+        CHECK(gp.vocab->end_ids().size() == 1 && gp.vocab->end_ids()[0] == 8);
+        const int64_t prompt[] = {5, 13, 6, 14, 8, 5, 9};   // ... <|eot|><|start|>assistant
+        const char* no_think = R"({"kind":"json_object","think":false})";
+        const char* hello_bnf = R"({"kind":"gbnf","bnf":"root ::= \"hello\""})";
+        int32_t tok = -1;
+        auto passes = [&](const std::string& spec, std::vector<int32_t> seq, const int64_t* p, size_t n) {
+            Guard g(gp);
+            return g.begin(spec, p, n, err) && g.on() && g.scan(seq.data(), (int) seq.size(), 0) == -1;
+        };
+        // the first refused token of a reply, and the mask it is drawn again under (`pick` is the draw)
+        auto refused = [&](const std::string& spec, std::vector<int32_t> seq, int32_t pick, Draws& d) {
+            Guard g(gp);
+            if (!g.begin(spec, prompt, 7, err)) return -2;
+            const int at = g.scan(seq.data(), (int) seq.size(), 0);
+            d = Draws{{pick}, {}, {}};
+            if (at >= 0) CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == pick);
+            return at;
+        };
+        // reasoning (JSON in it is free text), then the answer; several messages of reasoning; the answer at once
+        CHECK(passes(jo, {10, 11, 12, 6, 14, 1, 14, 7, 5, 9, 22, 13, 6, 0, 2, 3, 4, 1, 8}, prompt, 7));
+        CHECK(passes(jo, {22, 12, 6, 14, 7, 5, 9, 22, 12, 6, 14, 5, 9, 22, 13, 6, 0, 1, 8}, prompt, 7));
+        CHECK(passes(jo, {22, 13, 6, 0, 1, 8}, prompt, 7));
+        CHECK(passes(no_think, {22, 13, 6, 0, 1, 8}, prompt, 7));
+        // a GBNF of the request holds the answer too
+        CHECK(passes(hello_bnf, {22, 12, 6, 0, 7, 5, 9, 22, 13, 6, 14, 8}, prompt, 7));
+        Draws d;
+        // the value does not start before the header, and only the headers' text is drawn there
+        CHECK(refused(jo, {0}, 22, d) == 0);
+        CHECK(d.allows(10) && d.allows(22) && !d.allows(0) && !d.allows(6) && !d.allows(8) && !d.allows(14));
+        CHECK(refused(jo, {22, 15}, 12, d) == 1);
+        CHECK(d.allows(12) && d.allows(13) && d.allows(24) && !d.allows(15) && !d.allows(14) && !d.allows(6));
+        CHECK(refused(jo, {22, 13, 0}, 6, d) == 2);
+        CHECK(d.allows(6) && !d.allows(0) && !d.allows(13));
+        CHECK(refused(no_think, {22, 12}, 13, d) == 1);
+        CHECK(d.allows(13) && !d.allows(12));
+        // the reply does not end in its reasoning, nor before its value is whole; no message mark gets into the value
+        CHECK(refused(jo, {22, 12, 6, 14, 8}, 7, d) == 4);
+        CHECK(d.allows(7) && d.allows(14) && !d.allows(8));
+        CHECK(refused(jo, {22, 13, 6, 0, 8}, 2, d) == 4);
+        for (const int32_t mark : {5, 6, 7}) {
+            CHECK(refused(jo, {22, 13, 6, 0, 23, mark}, 14, d) == 5);
+            CHECK(d.allows(14) && !d.allows(5) && !d.allows(6) && !d.allows(7) && !d.allows(8));
+        }
+        // an answer that closes its message has only the reply's end after it
+        CHECK(refused(jo, {22, 13, 6, 0, 1, 7, 5}, 8, d) == 6);
+        CHECK(d.allows(8) && !d.allows(5));
+        // where the prompt leaves the reply: after the answer's header, inside reasoning, after a closed message, and
+        // with no message of this form at all
+        const int64_t in_answer[] = {5, 9, 22, 13, 6}, in_think[] = {5, 9, 22, 12, 6, 14}, closed[] = {5, 9, 22, 12, 6, 14, 7};
+        const int64_t plain[] = {14, 14};
+        CHECK(passes(jo, {0, 1, 8}, in_answer, 5));
+        CHECK(passes(jo, {14, 7, 5, 9, 22, 13, 6, 0, 1, 8}, in_think, 6));
+        CHECK(passes(jo, {5, 9, 22, 13, 6, 0, 1, 8}, closed, 7));
+        CHECK(!passes(jo, {0, 1, 8}, closed, 7));
+        CHECK(passes(jo, {0, 1, 8}, plain, 2) && passes(jo, {0, 1, 8}, nullptr, 0));
+        CHECK(!passes(jo, {0, 1, 7}, plain, 2));   // no message is open: there is none to close
+        const int64_t user_open[] = {5, 13}, fresh[] = {14, 5};
+        CHECK(passes(jo, {0, 1, 8}, user_open, 2) && passes(jo, {9, 22, 13, 6, 0, 1, 8}, fresh, 2));
+        // drafts stop where the header or the value refuses them, and a closed message proposes the next one's start
+        {
+            Guard g(gp);
+            CHECK(g.begin(jo, prompt, 7, err));
+            int32_t drafts[8] = {22, 13, 6, 0, 14};
+            CHECK(g.refine_drafts(drafts, 5, 8, false).n == 4);
+            int32_t early[8] = {0, 1};
+            CHECK(g.refine_drafts(early, 2, 8, false).n == 0);
+            const int32_t think[] = {22, 12, 6, 14, 7};
+            CHECK(g.scan(think, 5, 0) == -1);
+            int32_t next[4] = {-1, -1, -1, -1};
+            CHECK(g.propose_drafts(4, next) == 1 && next[0] == 5);
+        }
+        // a JSON answer with tools: the header says whether the message holds the value or a call
+        const std::string tools =
+            R"("tools":[{"type":"function","function":{"name":"hello","parameters":{"type":"object","properties":{}}}}])";
+        const std::string both = R"({"kind":"json_object",)" + tools + "}";
+        const std::vector<int32_t> call = {16, 17, 18, 14, 19, 17, 20, 17, 21};
+        std::vector<int32_t> seq = {22, 12, 6, 14, 7, 5, 9, 22, 14, 6};   // reasoning, then a message to the tool
+        seq.insert(seq.end(), call.begin(), call.end());
+        std::vector<int32_t> two = seq;
+        seq.push_back(8);
+        CHECK(passes(both, seq, prompt, 7));
+        for (const int32_t t : {7, 5, 9, 22, 14, 6}) two.push_back(t);
+        two.insert(two.end(), call.begin(), call.end());
+        two.push_back(8);
+        CHECK(passes(both, two, prompt, 7));
+        const std::string one_call = R"({"kind":"json_object","parallel":false,)" + tools + "}";
+        CHECK(!passes(one_call, two, prompt, 7));
+        CHECK(passes(both, {22, 13, 6, 0, 1, 8}, prompt, 7));
+        CHECK(refused(both, {22, 13, 6, 16}, 0, d) == 3);
+        CHECK(d.allows(0) && !d.allows(16));
+        CHECK(refused(both, {22, 14, 6, 0}, 16, d) == 3);
+        CHECK(d.allows(16) && !d.allows(0));
+        CHECK(refused(both, {22, 16}, 14, d) == 1);
+        CHECK(d.allows(12) && d.allows(13) && d.allows(14) && d.allows(15) && !d.allows(16));
+        CHECK(refused(jo, {22, 14}, 13, d) == 1);   // no tools offered
+        // text before a call: the reply then goes on to the call (or more reasoning), not to the value or its end
+        std::vector<int32_t> aside = {22, 15, 6, 14, 7, 5, 9, 22, 12, 6, 14, 7, 5, 9, 22, 14, 6};
+        aside.insert(aside.end(), call.begin(), call.end());
+        aside.push_back(8);
+        CHECK(passes(both, aside, prompt, 7));
+        CHECK(refused(both, {22, 15, 6, 14, 7, 5, 9, 22, 13}, 14, d) == 8);
+        CHECK(d.allows(12) && d.allows(14) && d.allows(15) && !d.allows(13) && !d.allows(24));
+        CHECK(refused(both, {22, 15, 6, 14, 8}, 7, d) == 4);
+        // tool calls alone start at their trigger: every message before passes, with the thinking on or off
+        for (const char* think : {"", R"("think":false,)"}) {
+            const std::string lazy = std::string(R"({"kind":"tools",)") + think + tools + R"(,"tool_choice":"auto"})";
+            std::vector<int32_t> reply = {22, 12, 6, 14, 0, 7, 5, 9, 22, 15, 6, 14, 7, 5, 9, 22, 14, 6};
+            reply.insert(reply.end(), call.begin(), call.end());
+            reply.push_back(8);
+            CHECK(passes(lazy, reply, prompt, 7));
+        }
+        set_tool_form(saved_tf);
+        set_reply_form(saved_rf);
+    }
     {   // Block-reply model with ty == 3 control tokens in tool_form (tools, think:false, json_object, json_schema+tools)
         const ToolForm saved_tf = tool_form();
         const ReplyForm saved_rf = reply_form();

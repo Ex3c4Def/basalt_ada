@@ -11,9 +11,13 @@ namespace basalt::program::grammar {
 /// a block. The guard lets any number of thinking blocks through and holds the grammar to the answer block, whose end
 /// it allows, as an end token, only once the grammar is complete (as llama.cpp's parser for such a reply: zero or more header +
 /// thinking, then header + text + the value + end).
+/// A header may go on as text that says whom the block is for, up to the token `header_end`: think_open and answer_open
+/// are then that text, a block to a tool is headed `call_to` + its name and holds the request's calls, and `aside_open`
+/// heads text shown before a call.
 struct ReplyForm {
     std::string think_open = "<think>", think_close = "</think>";
     std::string header, answer_open;
+    std::string header_end, call_to, aside_open;
     bool reply_opens_think = false;   ///< true when the model itself emits think_open (not prefilled by the prompt)
 };
 

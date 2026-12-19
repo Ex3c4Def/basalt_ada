@@ -52,6 +52,19 @@ public:
         f.call_join_end = "<|message|>";
         return f;
     }
+    // A reply is messages, each headed by its recipient: the reasoning to "self", the answer to "user", an update before a
+    // call to "commentary", a call to its tool.
+    program::grammar::ReplyForm reply_form() const override {
+        program::grammar::ReplyForm f;
+        f.header = "<|start|>";
+        f.header_end = "<|message|>";
+        f.think_open = "assistant to=self";
+        f.answer_open = "assistant to=user";
+        f.call_to = "assistant to=";
+        f.aside_open = "assistant to=commentary";
+        f.think_close = "<|eom|>";
+        return f;
+    }
     PreTokenizer pretokenizer() const override { return {"museglimmer", pretok_museglimmer, true}; }
     // gpu-mode split over up to 8 cards (split.hpp); no peer: a dense model has no experts to lend
     // the split fills the main card first: a later card is often the slower one

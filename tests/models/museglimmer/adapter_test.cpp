@@ -6,6 +6,7 @@
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
 #include "basalt/program/options.hpp"
 
@@ -52,6 +53,12 @@ int main(int argc, char** argv) {
           "the Atem call form names its trigger and raw-value close");
     check(tf.call_join == "<|eom|><|start|>assistant to=" && tf.call_join_end == "<|message|>",
           "a later call is a message of its own, after <|eom|>");
+    const program::grammar::ReplyForm rf = a->reply_form();
+    check(rf.header == n.turn && rf.header_end == tf.call_join_end && rf.think_close + rf.header + rf.call_to == tf.call_join,
+          "a message's marks are those a later call is joined with");
+    check(rf.think_open == rf.call_to + "self" && rf.answer_open == rf.call_to + "user" &&
+              rf.aside_open == rf.call_to + "commentary",
+          "the reasoning is addressed to self, the answer to user, an update to commentary");
     check(a->max_slots() > 1, "slots");
     {
         program::CommonOptions o;   // no pack: no drafter, so --spec falls back to plain decode

@@ -27,6 +27,8 @@ struct PackVocab {
     int32_t block_header = -1;        ///< a reply of blocks: the token that opens a block, else -1
     int32_t answer_open = -1;         ///< a reply of blocks: the tag of the answer block, or -1
     bool reply_opens_think = false;   ///< non-block reply: the model may emit think_open as its first token
+    int32_t header_end = -1;          ///< a reply of blocks with headers of text: the token that ends a header, else -1
+    std::string think_head, answer_head, aside_head, call_head;   ///< those headers (a call's without the tool's name)
 };
 
 /// `vocab_json` is tokenizer/vocab.json ({"token text": id}, byte-level BPE spelling), `types_json` is
@@ -117,6 +119,8 @@ private:
         bool blocks = false;              // this request's reply is read as blocks
         bool after_header = false;        // the last token opened a block
         bool header_starts_call = false;  // a grammar of blocks also allows tool calls opening with block_header
+        std::string head;                 // the text so far of the header being written (headers of text)
+        bool call_next = false;           // an aside was written: the reply goes on to a call, not to the answer
         Phase phase = Phase::answer;
     };
 
@@ -130,6 +134,18 @@ private:
     std::string describe() const;
     bool is_end(int32_t token) const;   // a token that ends the reply (not the block end)
 
+    // a header of text the reply may write, and what its block holds
+    struct Head {
+        enum class Holds { answer, thinking, aside, calls } holds;
+        std::string text;
+        bool fits(const State& s, std::string_view start) const {   // it may come now and starts with `start`
+            return text.starts_with(start) && !(s.call_next && holds == Holds::answer);
+        }
+    };
+    bool head_open(const State& s, std::string_view start) const;   // one of heads_ fits
+    bool enter_block(State& s, std::string_view head) const;        // the header ended; false when it is none of heads_
+    void enter_open_block(const int64_t* prompt, size_t n_prompt);
+
     PackVocab pv_;
     State state_;
     std::vector<uint32_t> mask_bits_;
@@ -141,6 +157,8 @@ private:
     bool must_call_ = false;                // every block that opens is a call
     bool text_only_ = false;     // no grammar and no calls: every block of a reply of blocks is a text block
     bool allow_think_ = true;    // a reply of blocks may think
+    std::vector<Head> heads_;    // headers of text: the ones this request allows
+    GrammarState calls_;         // and the grammar of a block to a tool
     int64_t windows_ = 0, misses_ = 0, fallbacks_ = 0, drafts_pruned_ = 0, drafts_proposed_ = 0, ns_ = 0;
 };
 
