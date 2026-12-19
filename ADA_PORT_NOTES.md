@@ -59,9 +59,8 @@ the fallback so the trap is never launched.
   server, 450 W, DDR5-4400, 4 rotated pairs): conv / struct / prose / decode_tps 111.2 / 200.3 / 120.4 / 170.2 -> 118.7 /
   212.3 / 127.3 / 180.1, +5.8 %, faster in every pair (basalt-bench: the HC read alone +3.53 %, the route on top +1.40 %).
   The gate's rows (100 chunks, T 3) are byte-identical; greedy, and sampled with `--adapt-swaps 0`, are identical.
-- Measuring: plain basalt-bench writes the per-window log unless `--no-windows` (about 2 % slower) and keeps the last of
-  a repeated engine flag (`--exp a=0,b=0`). The gate's rows follow the GPU slots, and a bigger binary leaves less VRAM:
-  fix `--expert-cache` when comparing builds; with it equal the rows are byte-identical.
+- Measuring: basalt-bench writes the per-window log unless `--no-windows` (about 2 % slower) and keeps the last of a
+  repeated engine flag. The gate's rows follow the GPU slots: fix `--expert-cache` when comparing builds.
 - DeepSeek-V4.1 on 8.9: its code uses no bulk copies, griddepcontrol or FP4 tensor cores; DSpark decodes MXFP4 in
   software. Since upstream 0.3.1+13 one kernel uses a cluster: the index key (`index_key_kernel`, attn_index.cu, eight
   blocks a token). Below 9.0 it compiles without its cluster and traps, and `index_keys()` runs `index_key_block_kernel`
@@ -104,8 +103,6 @@ the fallback so the trap is never launched.
   two equal cards): CUDA0's half called `dense_tc_pair`, which exits on 8.9, and the cluster `dec_gdn_rec`. On 8.9 it now
   runs qkv and z as two `dense_proj` and `dec_gdn_rec_split` + `dec_gdn_rec_norm` (the same bits as `dec_gdn_rec`,
   gdn_window.hpp); sm_120 is unchanged. The peer's mixer item already used the split form.
-- `gdn_head_split_parity` (both ranks on one card): bitwise but the combined out projection, 2.3-3.0x the layer's max
-  error in 11 of 60 cases (the threshold is 2x; the two-part sum's rounding, as on sm_120; left as it is).
 - `dec_gdn_parity` runs on 8.9 (modes 2 and 3 and the segment kernels the batch window uses there): PASS, bitwise.
   `peer_share_parity` runs with the share on the one card: ok. `ds41_peer_parity` passes with one card.
 - Not run end to end, for want of a second card: the expert tier, the layer split and its overlapped windows, the prompt
@@ -119,8 +116,7 @@ the fallback so the trap is never launched.
 - DeepSeek-V4.1: every `ds41_*` parity test passes on 8.9; no pack has been run (none downloaded).
 - The other Flash-Next formats (IQ1_S to Q8_0, the K-quants, Q2_0): their kernel parity tests pass on 8.9 (`iq_*`,
   `dec_moe_parity_kq`, `prefill_mmq_*`, `native_expert_parity_*`); only the NVFP4 pack has been run end to end.
-- End to end on the NVFP4 pack, 450 W: `generate_prompt_test`, `stdin_stop_test` and the grammar tests pass; vision
-  (`dynamic`, the sidecar on GPU 0 and on the CPU) reads the wordmark; the router swaps two models both ways.
+- End to end on the NVFP4 pack: `generate_prompt_test`, the grammar tests, vision and the router's model swap pass.
 - Windows only, left as they are: `file_expert_repin_test` (Linux's unified addressing) and `iq_avx512_test`'s frozen
   hashes under MSVC on Zen 5 (max rel error against double 4e-6).
 - sm_120-only tests skip below their compute capability: `hc_fused_parity`, `prefill_fp4_test`, `mid_chain_hold*`,
@@ -201,7 +197,7 @@ the fallback so the trap is never launched.
   | DQ8 fp16 | 0.00298 |   97.70 | 7.0733 |  228 |    450 |   186 | 8,778 | 7,587 |   7.17 |  81,158 |
   | DQ8 int8 | 0.00346 |   97.47 | 7.0746 |  222 |    479 |   186 | 8,739 | 7,442 |   6.87 | 136,085 |
 
-- A 5090 (400 W, MX8): conv 347, struct 628, prose 296, 16K 15,820. int8 KV fits 1.68x the context.
+- A 5090 (400 W, MX8): conv 347, struct 628, prose 296, 16K 15,820.
 
 ## Upstream 0.5.7+39, +79 and +148 (merged 2026-11-24 to 11-26)
 - +39: `gpu-mode` / `gpu-share` replace each model's multi-card logic; here every card may be sm_120 or sm_89 in every
@@ -221,31 +217,25 @@ the fallback so the trap is never launched.
   Flash-Next output identical; SASS as upstream's.
 
 ## Upstream 0.6.0+60: Gemma 4, ERNIE-5.5-Flash, Qwen3.8-35B-A3B, Inkling at 64 requests (merged 2026-11-29)
-- Conflicts: gu2.cuh (`launch_dependent_smem` takes the `pdl_kernel_ok` fallback), dense_ops.cu (the gating's flat
-  form below 9.0 is a template too, `dense_ops_parity` runs both), Inkling's attn / glue / prompt / session.
 - #808's Inkling NVFP4 / MXFP8 tile experts (sm_120a only) build for 8.9 (E2M1 by byte_perm, the same bits) but take
   29 % more GPU time here than the grouped kernels' dp4a: below 9.0 (`tile_experts`) the session takes
   native_expert_grouped, its finish `experts_finish_par` (bitwise finish_rows_kernel).
 - Gemma 4: NVFP4 experts are refused below 12.x (fp4::run); `--experts-mxfp8` runs. Its and ERNIE's parity tests pass.
-- CPU 125/125, GPU 178 with the known fails plus `inkling2_checkpoint_round_trip` and `adapter_builtin_test`; SASS of
+- CPU 125/125, GPU 178, the known fails plus `inkling2_checkpoint_round_trip` (its size check at 784, any card); SASS of
   77 files upstream's; Flash-Next output identical; decode_tps 182.1 / 182.3 (12 % below 11-26: the monitor on the card).
 - Inkling MX8: upstream's chain projections cost a window of 2-4 rows 2-6 % more here and the grouped experts' input
   went through the fast-math quantize. Below 9.0 the planes take q8p_w1 / q8p_mma again (`*_ada`; `INK_Q8P_CHAIN=1` the
-  chain) and quantize_q8_1_rows (IEEE): the gate's rows are the old fork's, 2 / 3 / 4 rows +0.1 / +0.6 / +0.9 %. The
-  struct text swings about 2 % run to run (the lookup skip rule's fixed 0.90 rate). Four requests: +0.8 to +2.7 %.
+  chain) and quantize_q8_1_rows (IEEE): the gate's rows are the old fork's. Struct swings about 2 % run to run.
 
 ## Upstream 0.6.2+312: Qwen3.6-35B-A3B, GLM-5.3-Flash, the 27B's tree verify (merged 2026-12-04)
-- 16 conflicts kept the fork's 8.9 handling; #972's `finish_row_kernel` replaces the fork's finish a block a row. NVTX
-  needs `NOMINMAX` on Windows.
 - Qwen3.6-35B-A3B's decode-window experts (moe_tile.cu, sm_120a only) build for 8.9 (E2M1 by table); below 12.0 a
   prompt chunk runs them too, 512 rows at a time (12.x: the FP4 grouped products, `fp4_moe_cores`).
   `qwen35_moe_parity_test`: 3.6e-4 from double, a token's rows bitwise at half the batch.
 - The 27B's UBTree verify (#1195): below 9.0 `rec_split_tree32_kernel` runs the cluster `rec_tree32_kernel`'s 32-row
   windows (`dec_gdn_parity` within 7.3e-7 of the CPU). GLM-5.3-Flash checks no compute capability; with a tiny pack two
   `glm5next_forward` checks fail (12 tokens in one window vs one at a time 2.4e-2 RMS over a 1.9e-2 bound).
-- CPU 143/143; GPU 203, 12 skip, the known fails plus `window_gemm_parity` (#1195's `norm_pack` sum order, any card);
-  SASS of 53 files upstream's; Flash-Next output identical; Inkling as before. A/B: Flash-Next decode_tps 174.4 vs
-  172.5 (inside a 4 % pair spread), 0.2 GiB fewer experts on the card (not traced).
+- CPU 143/143; GPU 203, the known fails plus `window_gemm_parity` (#1195's `norm_pack` sum order, any card); SASS of
+  53 files upstream's; Flash-Next output identical, decode_tps 174.4 vs 172.5 (inside a 4 % pair spread).
 
 ## Upstream 0.7.0+75: Qwen4-35B-A3B, continuous batching on the shared engine (merged 2026-12-06)
 - Three new libraries were sm_120a only (fp8_tma's W8A8 GEMM, the 35B-A3B's FP8 hc mix, prefill_i8): below 9.0 they
@@ -273,7 +263,6 @@ the fallback so the trap is never launched.
   with drafting on and off at one placement. A 16K read keeps the GPU 91-96 % busy (nsys): MMQ experts 41 % (products
   25, quantize, gather, SwiGLU, combine 16), int8 projections, attention, hyper-connections 13-14 % each. Each read
   lends expert slots to its buffers and refills them before the first token (CLI 4.19 GiB, 173 ms): 64K beats 16K.
-- 64 slots took 3.9 GiB of the experts' room (the first row); `max-running` defaults to 1 since 0.7.2.
 
 ## Upstream 0.7.2+189 and 0.7.3+573: MXFP8 pack, DMTP drafter, KV floor, peer copies (merged 2026-12-15)
 - #1248 removed the staged share (and `--exp solo_stage`). New 8.9 paths: DeepSeek's indexer on bf16 MMAs below 10.0
@@ -289,9 +278,21 @@ the fallback so the trap is never launched.
 ## Upstream 0.8.0+149: packs in parts, native DeepSeek packs, per-device sm_90 gates (merged 2026-12-17)
 - Upstream picks the sm_90 stream kernels per card (`sm90_usable`, as the fork's `stream_ok()` did) and gated
   dense_sk_q8 at 9.0 (8.0 again: its MMAs are 8.0's); the fork's 8.9 NVFP4 tiles launch through `launch_tile`.
-  The derived 45 % pin roof is WDDM-only; one card still pins up to the driver's budget.
 - CPU 186/186, GPU 234 with the 8 known fails; SASS of 106 files upstream's; Flash-Next identical at fp16 and int8.
   A/B, 450 W, DDR5-4800, Firefox idle: decode 180.7 / 180.5 tok/s, 16K and 64K level (-0.1 %).
+
+## Upstream 0.9.0+127: Mistral 5 Nano (merged 2026-12-19)
+- Mistral 5 builds for 8.9: the MXFP4 experts' prompt product (E2M1 widened to E4M3 by byte_perm, then the MXFP8 f16
+  form), SDSA's E4M3 MMA as two k16 FP16 MMAs below 10.0, the one-row stream step (a cluster) on the rows kernel, the
+  prompt scan's bulk-copy ring on 16-byte cp.async. Its parity tests pass; no pack has been run (none downloaded).
+- The batched draft pick (`sample_greedy_top_prob`, a cluster) has a flat form, a block a row, in one launch; the Qwen4
+  MTP drafter takes it too, with the three kernels' bits (`mtp_rows_parity`).
+- `cuda_cc_engine_compiled` (cuda_cc.hpp): upstream's new gates on the GDN, head and prompt splits asked for our compute
+  capability alone; here 8.9 counts where the build holds its code. Not run with two cards.
+- c90ed1b33 bounds host pins on Windows by 24x the card's free VRAM: 42-43 of 56.9 GiB here, 3,000 experts on the SSD
+  and sampled text that changed with the pinned size. One card takes the driver's budget alone (`host_pin_one_card`).
+- CPU 193/193, GPU 246 with 6 known fails; SASS of 117 files upstream's; Flash-Next identical at fp16 and int8. A/B,
+  450 W, DDR5-4800, 2.2 GiB of VRAM in other programs: decode 163.6 / 163.9 tok/s, 16K -0.4 %, 64K level.
 
 ## When a new build fails on the card
 An illegal-instruction or launch failure means a `__trap()` stub was launched: rerun with `CUDA_LAUNCH_BLOCKING=1`
