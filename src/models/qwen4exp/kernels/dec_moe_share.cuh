@@ -44,10 +44,9 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_kernel(const DmPlan* __res
 // dots (the same bits).  A down item waits for its group's gate/up items (counters, as dm_experts).
 constexpr int kTmaStages = 3;
 constexpr int kTmaStage = 11776;          // bytes: the largest item (32 IQ4_NL down rows, 8 IQ4_XS gate/up rows)
-// The TMA bulk-copy pipeline (mbarrier + cp.async.bulk + the cluster fence) needs sm_90: a build for an
-// older peer card compiles none of it, and the host side must not choose kind 1 there (the plain kernel
-// path below covers the same formats).
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+// The TMA bulk-copy pipeline (mbarrier + cp.async.bulk + the cluster fence) needs sm_90: below it the kernel traps
+// (DM_SM90_ONLY) and the host side must not choose kind 1 (the plain kernel path below covers the same formats). Every
+// architecture of a build defines and instantiates the kernel: one missing from a pass is not found on the others.
 constexpr int kTmaGuRows = 8, kTmaDownRows = 32;
 
 constexpr int kDmTmaCap = 128;   // static shared-memory budget keeps TMA tables at 128 entries
@@ -189,7 +188,6 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_tma_kernel(const DmPlan* _
     dm_experts_tma<TG, TD>(sm, ng, xq, L, gate, up, out, sync + 1, blockIdx.x, gridDim.x, 0);
     if (dm_arrive(sync, gridDim.x, sync + 1, ng)) sync[0] = 0u;
 }
-#endif  // sm_90+ (the TMA pipeline)
 
 // ---------------------------------------------------------------- the VRAM share as three launches, NR rows a warp
 // row_dot_multi over NR rows at once: each row's sums are row_dot_multi's (the same calls, k lane-strided, added in the
@@ -312,7 +310,6 @@ __global__ void __launch_bounds__(256) dm_gu_kernel(const DmPlan* __restrict__ p
     }
 }
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA kernel exists on this build
 template<int TG, int TD>
 int dm_vram_tma_blocks() {
     static int known[64] = {};
@@ -330,7 +327,6 @@ int dm_vram_tma_blocks() {
     }
     return known[dev];
 }
-#endif  // the TMA kernel exists on this build
 
 template<int TG, int TD>
 int dm_vram_blocks() {
