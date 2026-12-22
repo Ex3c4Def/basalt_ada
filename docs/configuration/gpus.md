@@ -346,12 +346,12 @@ to keep build times down); any other older card is refused at the start. Such a 
 ## An Ada (sm_89) card
 
 On this fork every path also runs on sm_89 (Ada): an Ada card can be the only card, the main card or any later card, in every mode
-a model runs. The build must hold its code: `-DCMAKE_CUDA_ARCHITECTURES=89` for Ada cards alone, `"120;89"` beside a Blackwell
-card (`-DPEER_ADA=ON` adds 89 to the list); the engine refuses at start a card its build holds no code for. On 8.9 the kernels
-that need thread-block clusters, bulk async copies or FP4 tensor cores are compiled out and their callers take plain kernels; on
-a Blackwell + Ada pair each card picks its own (the FP4 prompt paths run only when every card is 12.x). What each model does on
-8.9 and which packs have run is in the [Ada port notes](../../ADA_PORT_NOTES.md). No second card was available: every two-card
-mode has been checked only by the parity tests and with the 4090 alone running the `"120;89"` binary.
+a model runs but tensor (two Blackwell cards). The build must hold its code: `-DCMAKE_CUDA_ARCHITECTURES=89` for Ada cards alone,
+`"120;89"` beside a Blackwell card (`-DPEER_ADA=ON` adds 89 to the list); the engine refuses at start a card its build holds no
+code for. On 8.9 the kernels that need thread-block clusters, bulk async copies or FP4 tensor cores are compiled out and their
+callers take plain kernels; on a Blackwell + Ada pair each card picks its own (the FP4 prompt paths run only when every card is
+12.x). What each model does on 8.9 and which packs have run is in the [Ada port notes](../../ADA_PORT_NOTES.md). No second card
+was available: every two-card mode has been checked only by the parity tests and with one card running the `"120;89"` binary.
 
 Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three to six cards
 are welcome ([community](../community.md)).
