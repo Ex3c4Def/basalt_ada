@@ -8,7 +8,10 @@ must stay exactly as it was. Do not git commit, push or delete anything unless t
 
 ## State
 Built and run on an RTX 4090 until 2026-12-22; each upstream merge below says what 8.9 needed beyond the first port's 14
-files. The machine now holds an RTX 5090: 8.9 is compiled (`"120;89"`) and checked by reading and SASS, not run.
+files. The machine now holds an RTX 5090: `"120;89"` is built, and since 0.11.0+964 the 8.9 kernels also run there: a
+scratch build whose device code is 8.9 PTX, compiled by the driver, with a forced header answering 8.9 to the version
+queries and refusing opt-ins past Ada's 99 KB. A trap stub launched by mistake fails there too; speed and tensor-core sums
+stay the 5090's.
 
 ## Build (Windows, docs/platforms.md has the details)
 Needs Visual Studio 2022 C++ tools, CUDA 13.x, CMake 3.24+, Ninja. The desktop app does not load vcvars, so use
@@ -66,14 +69,9 @@ the fallback so the trap is never launched.
   the cluster form's bits (`block_sum`'s extra warps add zeros). sm_120a's SASS of attn_index.cu is unchanged apart from the
   added kernel. Its `ds41_*` parity tests (`-DBUILD_TESTING=ON`) pass on a 4090 at 450 W, the peer test only with one card.
   No pack has been run.
-- Frozen hashes: `ds41_router_parity`, `ds41_attn_index_parity` (gemv_bf16, compressor rows and keys) and
-  `ds41_dspark_parity` hash a kernel's output against the bits of the kernel it replaced, frozen upstream on Blackwell.
-  On the 4090 the replaced kernels (fork_4090's sources before 0.3.1+13) give other bits, and their replacements give
-  exactly those: router f4ec7c76f483174c, gemv 258e734e874cae57, compressor d2ec8ec03dfea810, DSpark MoE c7b1acee87ad0e77.
-  `frozen_for_device` (kernels/test_util.hpp) uses these below 9.0, upstream's values from 9.0 up.
-- Since 0.3.2+80 DSpark's MoE rows take q8_1 activations and dp4a (upstream 30ad59a6), other bits by design. Below 9.0
-  the frozen value is the 4090's own bits of that kernel (9c13389dbf259e5f), not checked against a replaced kernel; every
-  other check in `ds41_dspark_parity` passes.
+- Frozen hashes: `ds41_router_parity`, `ds41_attn_index_parity` and `ds41_dspark_parity` hash a kernel's output against
+  bits frozen on Linux; a Windows build draws other inputs (std::normal_distribution) on any card, so its values are
+  the second ones of `frozen_for_host` (kernels/test_util.hpp).
 - Draft reads: on 8.9 the draft graphs' hyper-connection reads, their router and q8_1 rows run as one kernel,
   `hc_fused_ada` (hc_fused_ada.cu), where `hc_fused` does not run; verify stays on `k_hc_ada`, `--exp hc_fused_ada=0`
   keeps the separate kernels. A one-row read takes fused_gr_read_multi's bits (drafts only): output and gate rows are
@@ -108,8 +106,6 @@ the fallback so the trap is never launched.
   to the 89-only build); never run with a Blackwell card.
 - The other Flash-Next formats (IQ1_S to Q8_0, the K-quants, Q2_0): their kernel parity tests pass on 8.9 (`iq_*`,
   `dec_moe_parity_kq`, `prefill_mmq_*`, `native_expert_parity_*`); only the NVFP4 pack has been run end to end.
-- Windows only, left as they are: `file_expert_repin_test` (Linux's unified addressing) and `iq_avx512_test`'s frozen
-  hashes under MSVC on Zen 5 (max rel error against double 4e-6).
 - sm_120-only tests skip below their compute capability: `hc_fused_parity`, `prefill_fp4_test`, `mid_chain_hold*`,
   `qsa_mid_parity`. moe_fp4.cu (library `prefill_fp4`) builds for the Blackwell "a" target alone, never run on 8.9.
 
@@ -160,8 +156,7 @@ the fallback so the trap is never launched.
   `CMAKE_CUDA_ARCHITECTURES` (the start refuses a card whose code the build lacks, `build_archs.hpp`). fp16 KV output
   differs by upstream's design (c8f54503). The one known SASS difference: verify_kernels.cu's two kernels load from
   constant-bank offset 8 instead of 0 (the fork's `g_l2_ahead_sink` comes first in the address table).
-- 0.5.0: Hy4-flash builds for 8.9 as it is (`attend_mma_kernel` opts in to 85,760 of 101,376 bytes); no pack run;
-  `file_expert_repin_test` fails on Windows (Linux's unpinned RAM copy).
+- 0.5.0: Hy4-flash builds for 8.9 as it is (`attend_mma_kernel` opts in to 85,760 of 101,376 bytes); no pack run.
 - 0.5.5: Inkling 2's fused window attention (a cluster of eight blocks) traps below 9.0 (`INK_NO_CLUSTER`) and
   `attention_window` takes upstream's split and combine; prompt NVFP4 experts take MMQ below 12.x (`fp4_cores()`). The
   drafter's `head_final_kernel` read back `*prev` (restrict, stored by thread 0): the sm_89 compiler hoists that load
@@ -182,7 +177,7 @@ the fallback so the trap is never launched.
 - +39: `gpu-mode` / `gpu-share` replace each model's multi-card logic; here every card may be sm_120 or sm_89 in every
   mode (upstream: sm_89 only as a Flash-Next peer). Inkling's tensor-core attention (#626, #606) is f16 mma within the
   opt-in limits; three Blackwell-frozen tests take 8.9 values (ad46f9ef). Inkling's gate (#579's bits) MX8 / DQ8 0.00296 /
-  97.73 %; all experts on the card up to MX8 80,918 / 135,718, DQ8 77,500 / 130,129 (fp16 / int8).
+  97.73 %.
 - +79: upstream builds one compute capability (#450); here one Blackwell one and 89 ("120;89", "121;89", "89"). #657's
   128x128 Q8 GEMM: `gemm_ada_kernel` gets a 128x128 instance (`q8_gemm_test` bitwise). #652's batched head took the
   hoisted-load fix again (91ea05ad); #673's window ring sums to other bits (an 8.9 hash). Gate MX8 0.00286 / 97.79 %;
@@ -192,14 +187,12 @@ the fallback so the trap is never launched.
   conv / prose +0.9 / +1.0 %. DFlash 2 on a pack converted here (`--dflash2`): prose +10.8 % (se 1.1), conv +0.8 %,
   struct -1.4 % against DSpark; its drafter costs 1.24 ms a window, 0.55 of it the whole head read as Q8 (the FP4 copy
   needs rows in 128s and the vocabulary is 200,058, on sm_120 too).
-- GPU suite: the known fails (+148 also `batch_graph_memory_test`: Windows lets cudaMalloc run past VRAM).
 
 ## Upstream 0.6.0+60: Gemma 4, ERNIE-5.5-Flash, Qwen3.8-35B-A3B, Inkling at 64 requests (merged 2026-11-29)
 - #808's Inkling NVFP4 / MXFP8 tile experts (sm_120a only) build for 8.9 (E2M1 by byte_perm, the same bits) but take
   29 % more GPU time here than the grouped kernels' dp4a: below 9.0 (`tile_experts`) the session takes
   native_expert_grouped, its finish `experts_finish_par` (bitwise finish_rows_kernel).
 - Gemma 4: NVFP4 experts are refused below 12.x (fp4::run); `--experts-mxfp8` runs. Its and ERNIE's parity tests pass.
-- Flash-Next output identical; decode_tps 182.1 / 182.3 (12 % below 11-26: the monitor on the card).
 - Inkling MX8: upstream's chain projections cost a window of 2-4 rows 2-6 % more here and the grouped experts' input
   went through the fast-math quantize. Below 9.0 the planes take q8p_w1 / q8p_mma again (`*_ada`; `INK_Q8P_CHAIN=1` the
   chain) and quantize_q8_1_rows (IEEE): the gate's rows are the old fork's. Struct swings about 2 % run to run.
@@ -211,7 +204,6 @@ the fallback so the trap is never launched.
 - The 27B's UBTree verify (#1195): below 9.0 `rec_split_tree32_kernel` runs the cluster `rec_tree32_kernel`'s 32-row
   windows (`dec_gdn_parity` within 7.3e-7 of the CPU). GLM-5.3-Flash checks no compute capability; with a tiny pack two
   `glm5next_forward` checks fail (12 tokens in one window vs one at a time 2.4e-2 RMS over a 1.9e-2 bound).
-- Tests the known fails plus `window_gemm_parity` (#1195's `norm_pack` sum order, any card); Flash-Next output identical.
 
 ## Upstream 0.7.0+75: Qwen4-35B-A3B, continuous batching on the shared engine (merged 2026-12-06)
 - Three new libraries were sm_120a only (fp8_tma's W8A8 GEMM, the 35B-A3B's FP8 hc mix, prefill_i8): below 9.0 they
@@ -223,14 +215,10 @@ the fallback so the trap is never launched.
   (stream, warp) class of hc8_down's columns, 0 differing bytes, decode_tps +6.8 % over the two kernels).
 - `kVerifyMaxT` is now a batch window's rows (256; a sequence's 8 are `kVerifySegMaxT`): `k_mid_ada` spilled 3,128
   bytes a thread, 7x slower, its tests passing; it takes kVerifySegMaxT. Compare `cuobjdump --dump-resource-usage`.
-- Three GPU tests fail since #1108 finds no cuBLASLt algorithm valid at every width (a chunk's bits depend on its
-  width). Flash-Next: struct identical, conv / prose other texts (upstream's numerics).
 - Qwen4-35B-A3B NVFP4 on the 4090 (450 W, DDR5-4800, int8 KV, `--ple-io ram`, 262,144 context), engine_bench community,
   tok/s conv / struct / prose / 16K / 64K: DFlash 2, one slot (96 % of the experts on the card) 209 / 463 / 198 / 11,780 /
   11,720; 64 slots (78 %) 189 / 447 / 168 / 8,379 / 9,727; drafter off (100 %) 153 / 157 / 158 / 13,281 / 15,066.
-- Drafts accepted 66 / 95 / 60 %; against the 5090 (400 W) decoding 0.43-0.54x, prompts 0.36-0.41x. A 16K read keeps
-  the GPU 91-96 % busy (MMQ experts 41 %). Each read lends expert slots to its buffers and refills them before the
-  first token (173 ms): 64K beats 16K.
+- Each prompt read lends expert slots to its buffers and refills them before the first token (173 ms): 64K beats 16K.
 
 ## Upstream 0.7.2+189 and 0.7.3+573: MXFP8 pack, DMTP drafter, KV floor, peer copies (merged 2026-12-15)
 - #1248 removed the staged share (and `--exp solo_stage`). New 8.9 paths: DeepSeek's indexer on bf16 MMAs below 10.0
@@ -246,15 +234,13 @@ the fallback so the trap is never launched.
 ## Upstream 0.8.0+149: packs in parts, native DeepSeek packs, per-device sm_90 gates (merged 2026-12-17)
 - Upstream picks the sm_90 stream kernels per card (`sm90_usable`, as the fork's `stream_ok()` did) and gated
   dense_sk_q8 at 9.0 (8.0 again: its MMAs are 8.0's); the fork's 8.9 NVFP4 tiles launch through `launch_tile`.
-  Flash-Next identical at fp16 and int8; A/B at 450 W level (decode 180.7 / 180.5 tok/s).
 
 ## Upstream 0.9.0+127: Mistral 5 Nano (merged 2026-12-19)
 - Mistral 5 builds for 8.9: the MXFP4 experts' prompt product (E2M1 widened to E4M3 by byte_perm, then the MXFP8 f16
   form), SDSA's E4M3 MMA as two k16 FP16 MMAs below 10.0, the one-row stream step (a cluster) on the rows kernel, the
   prompt scan's bulk-copy ring on 16-byte cp.async. Its parity tests pass; no pack has been run (none downloaded).
 - The batched draft pick (`sample_greedy_top_prob`, a cluster) has a flat form, a block a row, in one launch; the Qwen4
-  MTP drafter takes it too, with the three kernels' bits (`mtp_rows_parity`). Flash-Next identical at fp16 and int8;
-  A/B at 450 W level (decode 163.6 / 163.9 tok/s).
+  MTP drafter takes it too, with the three kernels' bits (`mtp_rows_parity`).
 - `cuda_cc_engine_compiled` (cuda_cc.hpp): upstream's new gates on the GDN, head and prompt splits asked for our compute
   capability alone; here 8.9 counts where the build holds its code. Not run with two cards.
 - c90ed1b33 bounds host pins on Windows by 24x the card's free VRAM: 42-43 of 56.9 GiB here, 3,000 experts on the SSD
@@ -269,16 +255,13 @@ the fallback so the trap is never launched.
   calls work. basalt-bench, int8 KV, seed 1, 450 W, DDR5-4800, the monitor on the card, tok/s (a 5090 at 400 W): conv /
   struct / prose 126 / 475 / 94 (292 / 999 / 199), drafts accepted 21 / 99 / 13 % (22 / 97 / 13), drafter off 41 (91),
   2K / 16K / 64K prompts 2,800 / 2,970 / 2,690 (9,637 / 10,268 / 7,409). Quality against BF16 is unmeasured.
-- Its JSON formats answered wrongly (upstream code, any card): with no `reply_form` the grammar held the reply from its
-  first token, before the ` to=user<|message|>` header. The fork's reply form takes headers of text (`header_end`).
 - fp4_dense's new epilogues (fp32 SwiGLU, and SwiGLU quantized in the kernel) are in `kernel_ada`, bitwise the two-step
   form. window_gemm's NVFP4 tensor-copy kernels trap below 9.0; `nvfp4_plain` / `nvfp4_swiglu_plain` keep the blocks
   8.9 ran before.
 - The MXFP4 expert product's 48-token tiles at two blocks an SM spill 76-88 bytes on 8.9 and are still faster: 16 % less
   time than one block without spills (Mistral 5's prompt shape), 85-87 against the former kernel's 63-77 TOP/s.
-- CPU 200/201 (1 skip). GPU 259: 26 skip, the 5 known fails, and `inkling2_kernels_parity`'s `moe_cpu_merge` check once,
-  not again in 16 runs (its kernel and test are unchanged; suspected: the test's memset and kernel on two streams). SASS
-  of 120 files upstream's; Flash-Next identical at fp16 and int8. A/B at 450 W: decode 155.8 / 159.2 tok/s, prompts level.
+- `inkling2_kernels_parity`'s `moe_cpu_merge` check failed once, not again in 16 runs (suspected: the test's memset and
+  kernel on two streams). Flash-Next identical; A/B at 450 W: decode 155.8 / 159.2 tok/s, prompts level.
 
 ## Upstream 0.10.0+437: Mistral 5 prompt kernels, two-card tensor mode, Muse Glimmer STQ (merged 2026-12-22)
 - New sm_90+ code: native_bf16's bulk L2 prefetch (a hint) from 9.0 only; mx8_dense (block-scaled MMA, tensor copies)
@@ -293,6 +276,23 @@ the fallback so the trap is never launched.
   with upstream's build too (`mistral5_kernels_parity`'s gdp_gate_norm codes, `mistral5_sdsa_parity`'s FP8 stress
   3.07e-2 against 3e-2). SASS of 132 files upstream's; Flash-Next identical at fp16 and int8. A/B on the 5090 (450 W,
   DDR5-4800, the monitor on the card): decode 323.2 / 322.4 tok/s (the pairs +1.3 and -1.8 %), 16K +1.4 %, 64K +3.0 %.
+
+## Upstream 0.11.0+964: verify windows of 32, Mistral 5 tensor mode, STQ peer prefill, DFly2.1 (merged 2026-12-27)
+- New 8.9 forms: the int8 bit-plane head's screen (i8p_head_ada.cuh) and prompt product (i8_planes_gemm_ada.cuh), both
+  on int8 MMAs with cp.async; NVFP4 KV reads by table (`e2m1x2_permute`); Mistral 5's FP8 attention as two k16 FP16 MMAs
+  (`SDSA_TC_FP8`; it fell to a less exact bf16 kernel); the greedy cluster pick a block a row (without it Hy4's DFly2.1
+  drafter ended at its first draft); -0 kept by the software E2M1 rounding, as the hardware convert does.
+- Trap stubs below their level, callers on the plain kernels: Mistral 5's prompt scan on tensor cores and its two-card
+  prompt ops, the MXFP8 STQ prompt. STQ peer prefill takes 8.9 cards only in pairs of 8.9; tensor mode still refuses them.
+- 8.9 on the 5090: 286 kernel tests; six still fail, none by the merge: two that fail with upstream's own build, three
+  frozen hashes taken on the 4090, and `museglimmer_draft` (one confidence 0.023 off, limit 0.018; the state before too).
+  Flash-Next's 8.9 text (int8 KV) is the same before and after the merge: greedy and sampled, five cases.
+- CPU 276/276; GPU 322 (35 min): 24 skip, 5 fail with upstream's build as well (the three above in 0.10.0+437,
+  `expert_tier_v8_homes_test`, `elastic_array_test`). SASS of 252 files upstream's; Flash-Next identical at fp16 and int8.
+  Muse Glimmer's JSON mode is upstream's now (its reply form replaced the fork's).
+- Upstream's code decoded 11 % slower here (292 / 329 tok/s): 7e561fd57's NVFP4 AVX-512 loop reads the RAM experts at 48
+  instead of 57 GB/s on a Ryzen 7 9800X3D. The former loop is back (2807c7686, the same bits). A/B (600 W, DDR5-4800, int8
+  KV): decode 371.4 / 368.8 tok/s, 16K -4.8 %, 64K -2.9 % (upstream's own build reads prompts as slowly; cause not found).
 
 ## When a new build fails on the card
 An illegal-instruction or launch failure means a `__trap()` stub was launched: rerun with `CUDA_LAUNCH_BLOCKING=1`
