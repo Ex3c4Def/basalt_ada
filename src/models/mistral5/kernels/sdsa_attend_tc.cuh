@@ -39,6 +39,10 @@ __device__ __forceinline__ float tc_exp2(float x) {
     asm volatile("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(r) : "f"(x));
     return r;
 }
+// A tile far below the running softmax maximum can still have a tiny nonzero weight. Bound the
+// reciprocal so even 448 / amax is finite and multiplying a zero lane cannot produce a NaN.
+constexpr float kTcMinAmax = 0x1p-119f;
+
 __device__ __forceinline__ float tc_rcp(float x) {
     float r;
     asm volatile("rcp.approx.ftz.f32 %0, %1;\n" : "=f"(r) : "f"(x));
@@ -82,6 +86,12 @@ __device__ __forceinline__ void tc_mma_u8s8(int32_t (&c)[4], const uint32_t (&a)
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+// FP8 rows run on tensor cores with FP8 products and fp32 sums, and below 10.0 as two k16 products of the codes as f16 (exact)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200 || __CUDA_ARCH__ < 1000)
+#define SDSA_TC_FP8 1
+#else
+#define SDSA_TC_FP8 0
+#endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 __device__ __forceinline__ void tc_mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile(
@@ -89,6 +99,17 @@ __device__ __forceinline__ void tc_mma_e4m3(float (&c)[4], const uint32_t (&a)[4
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#elif SDSA_TC_FP8
+__device__ __forceinline__ void tc_mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    namespace mx = basalt::kernels::mxmma;
+#pragma unroll
+    for (int s = 0; s < 32; s += 16) {   // the low pair of every word, then the high one
+        const uint32_t h[4] = {mx::e4m3x2_half2(a[0] >> s), mx::e4m3x2_half2(a[1] >> s), mx::e4m3x2_half2(a[2] >> s),
+                               mx::e4m3x2_half2(a[3] >> s)};
+        const float t[4] = {c[0], c[1], c[2], c[3]};
+        mx::mma_f16_k16(c, h, mx::e4m3x2_half2(b0 >> s), mx::e4m3x2_half2(b1 >> s), t);
+    }
 }
 #endif
 
@@ -229,14 +250,14 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
                 const float a0 = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
                 const float amax0 = tc_red_max<32>(a0);
                 const float qs0 = amax0 / kQMax;
-                const float inv0 = amax0 > 0.f ? (kQMax / amax0) : 0.f;
+                const float inv0 = kQMax / fmaxf(amax0, kTcMinAmax);
                 float4 dq0, dq1;
                 tc_quant_q4<F>(v, inv0, p_hi, dq0, qs0);
                 const float4 rem = make_float4(v.x - dq0.x, v.y - dq0.y, v.z - dq0.z, v.w - dq0.w);
                 const float a1 = fmaxf(fmaxf(fabsf(rem.x), fabsf(rem.y)), fmaxf(fabsf(rem.z), fabsf(rem.w)));
                 const float amax1 = tc_red_max<32>(a1);
                 const float qs1 = amax1 / kQMax;
-                const float inv1 = amax1 > 0.f ? (kQMax / amax1) : 0.f;
+                const float inv1 = kQMax / fmaxf(amax1, kTcMinAmax);
                 tc_quant_q4<F>(rem, inv1, p_lo, dq1, qs1);
                 if (lane == 0) {
                     sm.qs_hi[gp][h] = qs0 * scale_log2;
@@ -311,7 +332,7 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
                     sm.s[grp][g + 8][kk + 1] = ((float) acc_hi[3] * qs_hi1 + (float) acc_lo[3] * qs_lo1) * ks_1;
                 }
             } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if SDSA_TC_FP8
                 float acc_hi[4] = {}, acc_lo[4] = {};
 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
@@ -369,8 +390,8 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
                 const float w11 = pv1 * sm.sc[sm_kp + 1][3];
                 const float pm0 = tc_red_max<16>(fmaxf(fabsf(w00), fabsf(w01)));
                 const float pm1 = tc_red_max<16>(fmaxf(fabsf(w10), fabsf(w11)));
-                const float inv0 = pm0 > 0.f ? (kPMax * tc_rcp(pm0)) : 0.f;
-                const float inv1 = pm1 > 0.f ? (kPMax * tc_rcp(pm1)) : 0.f;
+                const float inv0 = kPMax * tc_rcp(fmaxf(pm0, kTcMinAmax));
+                const float inv1 = kPMax * tc_rcp(fmaxf(pm1, kTcMinAmax));
                 uint8_t h00, l00, h01, l01, h10, l10, h11, l11;
                 tc_quant_p1<F>(w00, inv0, h00, l00);
                 tc_quant_p1<F>(w01, inv0, h01, l01);
@@ -444,7 +465,7 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
                         o[j][3] += ((float) acc_hi[3] + (float) acc_lo[3] * kPLoScale) * ps1;
                     }
                 } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if SDSA_TC_FP8
                     float acc_hi[4] = {}, acc_lo[4] = {};
                     tc_mma_e4m3(acc_hi, ph, b0, b1);
                     tc_mma_e4m3(acc_lo, pl, b0, b1);
@@ -512,14 +533,14 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
         for (int gp = 0; gp < 2; ++gp) {
             const float4 v = *reinterpret_cast<const float4*>(qr + (size_t) warp * kTcD + gp * 128 + lane * 4);
             const float amax0 = tc_red_max<32>(fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
-            const float qs0 = amax0 / kQMax, inv0 = amax0 > 0.f ? (kQMax / amax0) : 0.f;
+            const float qs0 = amax0 / kQMax, inv0 = kQMax / fmaxf(amax0, kTcMinAmax);
             uint32_t p_hi, p_lo;
             float4 dq0, dq1;
             tc_quant_q4<F>(v, inv0, p_hi, dq0, qs0);
             const float4 rem = make_float4(v.x - dq0.x, v.y - dq0.y, v.z - dq0.z, v.w - dq0.w);
             const float amax1 =
                 tc_red_max<32>(fmaxf(fmaxf(fabsf(rem.x), fabsf(rem.y)), fmaxf(fabsf(rem.z), fabsf(rem.w))));
-            const float qs1 = amax1 / kQMax, inv1 = amax1 > 0.f ? (kQMax / amax1) : 0.f;
+            const float qs1 = amax1 / kQMax, inv1 = kQMax / fmaxf(amax1, kTcMinAmax);
             tc_quant_q4<F>(rem, inv1, p_lo, dq1, qs1);
             if (lane == 0) {
                 sm.qs_hi[gp][warp] = qs0 * scale_log2;
@@ -567,7 +588,7 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
                 sm.s[grp][g][kk] = ((float) acc_hi[0] * qs_hi0 + (float) acc_lo[0] * qs_lo0) * ks_0;
                 sm.s[grp][g][kk + 1] = ((float) acc_hi[1] * qs_hi0 + (float) acc_lo[1] * qs_lo0) * ks_1;
             } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if SDSA_TC_FP8
                 float acc_hi[4] = {}, acc_lo[4] = {};
 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
@@ -604,8 +625,8 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
                 const float w10 = pv0 * sm.sc[sm_kp][3], w11 = pv1 * sm.sc[sm_kp + 1][3];
                 const float pm0 = tc_red_max<16>(fmaxf(fabsf(w00), fabsf(w01)));
                 const float pm1 = tc_red_max<16>(fmaxf(fabsf(w10), fabsf(w11)));
-                const float inv0 = pm0 > 0.f ? (kPMax * tc_rcp(pm0)) : 0.f;
-                const float inv1 = pm1 > 0.f ? (kPMax * tc_rcp(pm1)) : 0.f;
+                const float inv0 = kPMax * tc_rcp(fmaxf(pm0, kTcMinAmax));
+                const float inv1 = kPMax * tc_rcp(fmaxf(pm1, kTcMinAmax));
                 uint8_t h00, l00, h01, l01, h10, l10, h11, l11;
                 tc_quant_p1<F>(w00, inv0, h00, l00);
                 tc_quant_p1<F>(w01, inv0, h01, l01);
@@ -656,7 +677,7 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
                     o[j][0] += ((float) acc_hi[0] + (float) acc_lo[0] * kPLoScale) * ps0;
                     o[j][1] += ((float) acc_hi[1] + (float) acc_lo[1] * kPLoScale) * ps0;
                 } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if SDSA_TC_FP8
                     float acc_hi[4] = {}, acc_lo[4] = {};
                     tc_mma_e4m3(acc_hi, ph, b0, b1);
                     tc_mma_e4m3(acc_lo, pl, b0, b1);
@@ -686,7 +707,7 @@ __global__ void __launch_bounds__(kTcThreads, 3) attend_rows_tc_kernel(
     const int32_t n = pos[r0 + (int) blockIdx.x] + 1;
     const int32_t nk = n > top_k ? top_k : n;
     if constexpr (F == KvFmt::Int8
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if SDSA_TC_FP8
                   || F == KvFmt::Fp8
 #endif
     ) {
@@ -702,7 +723,7 @@ __global__ void __launch_bounds__(kTcThreads, 4) attend_rows_tc_h8_sel_kernel(
     int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out) {
     extern __shared__ __align__(16) uint8_t dyn_smem[];
     if constexpr (F == KvFmt::Int8
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if SDSA_TC_FP8
                   || F == KvFmt::Fp8
 #endif
     )

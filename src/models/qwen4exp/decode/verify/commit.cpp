@@ -292,7 +292,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         if (gs_split_ && gs_live_) {   // the peer's heads, on its stream behind its window
             const OnDevice on(gs_dev_);
             gs_ca_.n_keep = h_commit_;
-            basalt::kernels::gdn_commit_layers(gs_ca_, dm_->ps, kCommitBlocks, dm_rows_);   // the tail keeps at most this many rows
+            basalt::kernels::gdn_commit_layers(gs_ca_, dm_->ps, kCommitBlocks, n_keep);   // the peer's commit holds this window's kept rows, like the graph above
         }
         // set_commit_async: no wait here - the next window's first node waits for the epoch (the host names it in
         // h_pend_), and the drafter (its own stream) reads only this window's final rows and its own K/V.  h_commit_ is
@@ -336,7 +336,21 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         }
     if ((orig_parts & 1) && ss_->kv_disk != nullptr && next_ == nullptr) {
         const int64_t complete_blocks = (fl_.pos0 + n_keep) / shapes_of(*g_).page_size;
-        if (!ss_->kv_disk->flush_all_layers(complete_blocks, err, 64)) return false;
+        bool synced_cm = false;
+        for (int64_t qi = ss_->qsa_ord0; qi < ss_->qsa_ord0 + ss_->qsa_alloc; ++qi) {
+            const QsaState& qst = ss_->qsa_states[qi];
+            if (qst.kv_disk == nullptr || qst.kv_disk_layer < 0) continue;
+            const int64_t prev_fl = qst.kv_disk->flushed_blocks(qst.kv_disk_layer);
+            if (complete_blocks - prev_fl < 64) continue;
+            if (!qst.kv_disk->flush_committed(qst.kv_disk_layer, complete_blocks, err)) return false;
+            if (!synced_cm && commit_pending_) {
+                cudaStreamWaitEvent(cs_, commit_done_, 0);
+                synced_cm = true;
+            }
+            basalt::kernels::kv_disk_idx_q8p_quantize_range(qst.idx_pooled, qst.idx_pooled_stride,
+                                                            qst.kv_disk->prefetch_dev(qst.kv_disk_layer), prev_fl,
+                                                            complete_blocks, cs_);
+        }
     }
     ms_commit += ms_since(t0);
     // tensor mode: rank 1's verifier commits the same rows (its own KV and states) in the same call

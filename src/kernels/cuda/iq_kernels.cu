@@ -4,6 +4,7 @@
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at llama.cpp commit
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -42,11 +43,13 @@
 #include "iq_kernels_down.cuh"
 #include "mxfp4_cpasync.cuh"
 #include "mxfp4_expert_staged.cuh"
+#include "mxfp4_sectors.cuh"
 #include "iq_kernels_quant.cuh"
 #include "iq_kernels_launch.cuh"
 #include "mxfp4_down_sparse.cuh"   // after the launch helpers: its launches are programmatic dependents too
 
 #ifndef IQ_DEV_ONLY   // host side: another translation unit takes only the device code above
+#include "mxfp4_resident.cuh"
 #include "mx_mma.cuh"
 namespace basalt::kernels {
 #include "nvfp4_grouped_mma.cuh"
@@ -86,30 +89,25 @@ __global__ void __launch_bounds__(256, 2) native_down_stream_kernel(const unsign
 }
 
 // The SMs of the current device: the persistent grids take as many blocks as fit on every one.
-int sm_count() {
-    static int sms[64] = {};
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (sms[dev] == 0) cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
-    return sms[dev];
-}
+int sm_count() { return cuda_launch::device_sms(); }
 
 // The shared memory the stream grids take beyond 48 KB, set once a device for every instantiation.
 template<int TY, int CT>
-bool stream_smem_one() {
-    return cudaFuncSetAttribute(native_gu_stream_kernel<TY, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kNvSmemBytes<TY, 2304, true, CT>) == cudaSuccess &&
-           cudaFuncSetAttribute(native_down_stream_kernel<TY, true, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kNvSmemBytes<TY, 1152, false, CT>) == cudaSuccess &&
-           cudaFuncSetAttribute(native_down_stream_kernel<TY, false, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kNvSmemBytes<TY, 1152, false, CT>) == cudaSuccess;
+bool stream_smem_one(int dev) {
+    return cuda_launch::ensure_dynamic_smem<native_gu_stream_kernel<TY, CT>>(kNvSmemBytes<TY, 2304, true, CT>, dev) ==
+               cudaSuccess &&
+           cuda_launch::ensure_dynamic_smem<native_down_stream_kernel<TY, true, CT>>(kNvSmemBytes<TY, 1152, false, CT>,
+                                                                                     dev) == cudaSuccess &&
+           cuda_launch::ensure_dynamic_smem<native_down_stream_kernel<TY, false, CT>>(
+               kNvSmemBytes<TY, 1152, false, CT>, dev) == cudaSuccess;
 }
 void stream_smem() {
-    static bool set[64] = {};
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (set[dev]) return;
-    set[dev] = stream_smem_one<40, 1>() && stream_smem_one<40, 2>() && stream_smem_one<46, 1>() && stream_smem_one<46, 2>();
+    static std::atomic<bool> set[cuda_launch::kMaxDevices];
+    const int dev = cuda_launch::current_device();
+    if (dev >= 0 && set[dev].load(std::memory_order_acquire)) return;
+    const bool ok = stream_smem_one<40, 1>(dev) && stream_smem_one<40, 2>(dev) && stream_smem_one<46, 1>(dev) &&
+                    stream_smem_one<46, 2>(dev);
+    if (ok && dev >= 0) set[dev].store(true, std::memory_order_release);
 }
 
 template<int TY, int CT>
@@ -195,20 +193,26 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
     }
 }
 
-void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
+void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream, bool lead_fm) {
     const long long n = (long long) n_rows * n_cols;
     if (n <= 0) return;
-    quantize_q8_1_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
+    const unsigned blocks = (unsigned) ((n + 255) / 256);
+    if (lead_fm) quantize_q8_1_kernel<true><<<blocks, 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
+    else quantize_q8_1_kernel<false><<<blocks, 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
     check("quantize_q8_1_rows");
 }
 
 void quantize_q8_1_rows_copy(const float* x, int64_t n_rows, int64_t n_cols, void* y, const void* src, void* dst,
-                             int n_words, void* stream) {
+                             int n_words, void* stream, bool lead_fm) {
     const long long n = (long long) n_rows * n_cols;
     const unsigned qblocks = (unsigned) ((n + 255) / 256), cblocks = (unsigned) ((n_words + 255) / 256);
     if (qblocks + cblocks == 0) return;
-    quantize_q8_1_copy_kernel<<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
-        x, (block_q8_1*) y, n, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words);
+    if (lead_fm)
+        quantize_q8_1_copy_kernel<true><<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
+            x, (block_q8_1*) y, n, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words);
+    else
+        quantize_q8_1_copy_kernel<false><<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
+            x, (block_q8_1*) y, n, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words);
     check("quantize_q8_1_rows_copy");
 }
 
@@ -493,6 +497,13 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
     const bool v1 = g_grouped_v1;
+    // Validate both planes before launching any reader of a resident expert.
+    if (L.down_sectors && (L.colmajor_down || ACT != Act::Relu2 || L.relu2_cap != 16.f ||
+                           !mxfp4_gu_relu2_halfwarp_usable(L) || !mxfp4_down_staged_usable(L) ||
+                           L.up_off || L.down_off != 1671168 || L.bytes != 3342336)) {
+        basalt::log::error("basalt", "native_expert_grouped: invalid MXFP4 sector layout");
+        std::exit(1);
+    }
     // a column-major W_down: relu2 writes the nonzero-code masks into h's place (h is not used by the gateless path;
     // the masks are 1/32 of it) and the sparse down kernel reads them
     uint32_t* act_mask = (uint32_t*) h;
@@ -520,6 +531,9 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         Lh.up_off = L.up_off + (size_t) Lh.n_ff * L.up_row;
     }
     const NativeExpertLayout& Lg = Lh;
+    // For small resident groups the paired rows halve the gate/up grid. The PCIe grid strides over
+    // groups and wide windows benefit from decoding the weights once for several entries.
+    const bool rows2 = Lg.n_embd == 2048 && Lg.n_ff == 512 && cap_entries <= 64 && grid_groups <= 0;
     const dim3 ggu((unsigned) ((2 * Lg.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
     if (g_exp_phase != 2) {
     if (ACT == Act::Relu2 && (L.up_type != L.gu_type || L.n_ff % 64 != 0)) {
@@ -558,7 +572,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
     } else
     switch (L.gu_type) {
-#define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, Lg, gate, up, !v1, gu_rows2_on() && cap_entries <= 16, mxfp4_cpasync); break;
+#define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, Lg, gate, up, !v1, rows2, mxfp4_cpasync); break;
         GU_FMTS(GU_CASE)
 #undef GU_CASE
         default: basalt::log::error("basalt", "native_expert_grouped: gate/up type %d", L.gu_type); std::exit(1);
@@ -611,7 +625,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
                 gate, up, grp_start, n_groups, (int) L.n_ff, limit, hq);
     } else if (sw_v1) {
         swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
-        quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
+        quantize_q8_1_kernel<false><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
     } else if (chain) {
         launch_dependent(swiglu_q8_1_entries_pdl_kernel, dim3((unsigned) ((nh + 255) / 256)), s, (const float*) gate,
                          (const float*) up, grp_start, n_groups, (int) L.n_ff, hq);
@@ -622,6 +636,18 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
+    if (L.down_sectors) {
+        const dim3 grid(24, (unsigned) gy);
+        // Both variants read sector weights. Use paired register lookups on narrow windows.
+        if (chain && cap_entries == cap_groups && cap_entries <= 30 && cap_entries % 10 == 0)
+            launch_dependent_smem<512>(sector_down<true>, grid, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else if (chain)
+            launch_dependent_smem<512>(sector_down<false>, grid, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else
+            sector_down<false><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        check("native_expert_grouped/sectors");
+        return;
+    }
     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
     // The streamed NVFP4 down kernel uses a different reduction order. Mixed experts keep the per-entry order.
@@ -674,6 +700,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     else
         grouped_impl<Act::Plain>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch,
                                  out, stream, grid_groups, 0.0f);
+}
+
+const float* native_expert_hidden(const NativeExpertLayout& L, void* scratch, int64_t cap_entries, void* stream) {
+    if (exl3_family(L.gu_type) || L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.swiglu_limit > 0.0f || L.relu2_cap > 0.0f)
+        return nullptr;
+    const long long n = (long long) cap_entries * L.n_ff;
+    const size_t fa = ((size_t) n * sizeof(float) + 255) & ~(size_t) 255;   // grouped_impl's rows
+    const float* gate = (const float*) scratch;
+    const float* up = (const float*) ((const uint8_t*) scratch + fa);
+    float* h = (float*) ((uint8_t*) scratch + 2 * fa);
+    swiglu_entries_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gate, up, h, n);
+    check("native_expert_hidden");
+    return h;
 }
 
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,

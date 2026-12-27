@@ -19,6 +19,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/tma_device.hpp"
 
 #include <cuda_runtime.h>
 
@@ -263,7 +264,7 @@ int run_graph_case(std::mt19937& rng) {
     const bool l1 = k::qsa_block_topk_cluster(d_sc.p, d_st.p, nq, max_blocks, cap, s, d_new.p, cs);
     const bool l2 = k::sample_greedy_cluster(d_l.p, nq, nv, a_new.p, cs);
     ck(cudaStreamEndCapture(cs, &g), "end capture");
-    if (!l1 && !l2) {   // no cluster code here (a card or a build without cluster support): nothing to compare
+    if (!l1 && (!l2 || !k::tma_device())) {   // no cluster code here (a card or a build without cluster support): nothing to compare
         if (g) cudaGraphDestroy(g);
         cudaStreamDestroy(cs);
         return -1;

@@ -307,7 +307,8 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_dyn_kernel(GdnCommi
     const uint32_t e = ctl->w[kCtlWords * 8];
     const int set = (int) (e & 1u);
     if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0) st_release(ctl_word(ctl, set, 3), e);
-    commit_drain<MAXT>(a, min(*a.n_keep, kVerifySegMaxT), conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
+    // MAXT is this item's ceiling: the host sized the graph's rows to the kept rows it can drain
+    commit_drain<MAXT>(a, min(*a.n_keep, MAXT), conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
 }
 
 // The first node of a window: when the newest epoch has not been finished by a finisher yet, claims what the commit
@@ -326,7 +327,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLay
     if (e == s_f) return;
     const int set = (int) (e & 1u);
     spin_until_eq(ctl_word(ctl, set, 2), e, abort, 1);
-    const int n = min(__ldcg(a.n_keep), kVerifySegMaxT);
+    const int n = min(__ldcg(a.n_keep), MAXT);   // as above: MAXT bounds the rows this grid's commit holds
     commit_drain<MAXT>(a, n, conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
     const int total = commit_total(a, conv_blocks);
     spin_until_eq(ctl_word(ctl, set, 1), (uint32_t) total, abort, 2);
@@ -353,7 +354,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     uint32_t* const claim = ctl->w + (size_t) kCtlWords * 10;
     __shared__ int s_i;
     const bool lead = threadIdx.x == 0 && threadIdx.y == 0;
-    const int n = min(__ldcg(a.n_keep), kVerifySegMaxT);
+    const int n = min(__ldcg(a.n_keep), MAXT);   // as above: MAXT bounds the rows this grid's commit holds
     for (;;) {
         if (lead) {
             const int c = (int) min(__ldcg(claim), (uint32_t) total);
@@ -452,19 +453,19 @@ __device__ __forceinline__ GdnCommitLayers seg_commit_args(const GdnCommitSeg& s
     a.gate = s.gate + (size_t) r.row0 * s.h_v; a.beta = s.beta + (size_t) r.row0 * s.h_v;
     a.state_stride = s.state_stride; a.h_stride = s.h_stride; a.gb_stride = s.gb_stride;
     a.C = s.C; a.h_k = s.h_k; a.h_v = s.h_v; a.n_layers = s.n_layers;
-    a.conv_only = s.single_in_place != 0 && r.n == 1;
+    a.conv_only = s.conv_only != 0 || (s.single_in_place != 0 && r.n == 1);
     return a;
 }
 
 // Moves (r, i) on to the next item at or after it that a row commits: rows that keep nothing or are not a segment's first
-// row have none, and a one-row window that wrote its state in place has only its conv items.
+// row have none, and a one-row window that wrote its state in place, or any row under the fold, has only its conv items.
 __device__ __forceinline__ void seg_commit_settle(const GdnCommitSeg& s, int per_state, int per_layer, int per_row, int& r,
                                                   int& i) {
     while (r < s.n_rows) {
         if (i >= per_row) { i -= per_row; ++r; continue; }
         const SegRow row = s.rows[r];
         if (row.j != 0 || row.n_keep <= 0) { ++r; continue; }
-        if (s.single_in_place != 0 && row.n == 1 && i % per_layer < per_state) { i += (int) gridDim.x; continue; }
+        if ((s.conv_only != 0 || (s.single_in_place != 0 && row.n == 1)) && i % per_layer < per_state) { i += (int) gridDim.x; continue; }
         return;
     }
 }

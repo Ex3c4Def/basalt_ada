@@ -231,24 +231,22 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
     }
 }
 
-// y[t][n] = sum_k x[t][k] w[n][k] in fp32: a block of 128 threads per 32 rows x 64 outputs, K in steps of 16 through shared
-// memory (both tiles k-major), each thread 4 rows x 4 outputs. Every output sums its products in k order, so a row's result
-// does not depend on the rows beside it.
-// Bitwise-identical 3-stage cp.async f32_rows_dot: loads row-major K=32 stages directly via 16B cp.async.cg (1 barrier/stage),
-// reads strided rows (stride 36 floats == 4 banks mod 32 -> conflict-free LDS.128), and accumulates fmaf in exact k=0..K-1 order.
-template <int BT, int BN, int BK, int ST, int THR_T, int THR_N, int MIN_BLK>
-__global__ void __launch_bounds__(THR_T * THR_N, MIN_BLK)
-f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
-                            int64_t T, int64_t N, int64_t K) {
-    constexpr int LD = BK + 4;
+// Each block computes BT rows x BN outputs, staging BK values at a time with 16-byte cp.async copies.
+// The row stride pads each shared row by 16 bytes. All tile shapes accumulate in k order so each
+// output stays bitwise independent of the length of the batch.
+template <int BT, int BN, int BK, int ST, int THR_T, int THR_N, typename W, bool N_FIRST = false>
+__device__ __forceinline__ void f32_rows_dot_cpasync_stage(const float* __restrict__ x, const W* __restrict__ w,
+                                                           float* __restrict__ y, int64_t T, int64_t N, int64_t K,
+                                                           float (&xs)[ST][BT][BK + 4],
+                                                           W (&ws)[ST][BN][BK + (sizeof(W) == 2 ? 8 : 4)]) {
     constexpr int RT = BT / THR_T, RN = BN / THR_N;
     constexpr int NTHR = THR_T * THR_N;
-    __shared__ __align__(16) float xs[ST][BT][LD];
-    __shared__ __align__(16) float ws[ST][BN][LD];
+    constexpr int W_PER_16 = (int) (16 / sizeof(W));
 
     const int tid = threadIdx.x;
     const int tr = tid / THR_N, tc = tid % THR_N;
-    const int64_t t0 = (int64_t) blockIdx.x * BT, n0 = (int64_t) blockIdx.y * BN;
+    const int64_t t0 = (int64_t) (N_FIRST ? blockIdx.y : blockIdx.x) * BT;
+    const int64_t n0 = (int64_t) (N_FIRST ? blockIdx.x : blockIdx.y) * BN;
     const int n_stages = (int) (K / BK);
 
     const auto issue_stage = [&](int s, int stg) {
@@ -259,9 +257,9 @@ f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const float* __restrict
             rt_cp16(&xs[s][r][k4], x + min(t0 + r, T - 1) * K + k0 + k4);
         }
 #pragma unroll
-        for (int q = tid; q < BN * (BK / 4); q += NTHR) {
-            const int r = q / (BK / 4), k4 = (q % (BK / 4)) * 4;
-            rt_cp16(&ws[s][r][k4], w + min(n0 + r, N - 1) * K + k0 + k4);
+        for (int q = tid; q < BN * (BK / W_PER_16); q += NTHR) {
+            const int r = q / (BK / W_PER_16), kw = (q % (BK / W_PER_16)) * W_PER_16;
+            rt_cp16(&ws[s][r][kw], w + min(n0 + r, N - 1) * K + k0 + kw);
         }
     };
 
@@ -286,22 +284,55 @@ f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const float* __restrict
             asm volatile("cp.async.commit_group;" ::: "memory");
         }
 
+        if constexpr (std::is_same_v<W, uint16_t>) {
 #pragma unroll
-        for (int k4 = 0; k4 < BK; k4 += 4) {
-            float4 av[RT], bv[RN];
+            for (int k8 = 0; k8 < BK; k8 += 8) {
+                uint4 bw[RN];
 #pragma unroll
-            for (int i = 0; i < RT; ++i) av[i] = *reinterpret_cast<const float4*>(&xs[cur][tr + i * THR_T][k4]);
+                for (int j = 0; j < RN; ++j)
+                    bw[j] = *reinterpret_cast<const uint4*>(&ws[cur][tc + j * THR_N][k8]);
 #pragma unroll
-            for (int j = 0; j < RN; ++j) bv[j] = *reinterpret_cast<const float4*>(&ws[cur][tc + j * THR_N][k4]);
+                for (int sub = 0; sub < 2; ++sub) {
+                    float4 av[RT];
 #pragma unroll
-            for (int i = 0; i < RT; ++i)
+                    for (int i = 0; i < RT; ++i)
+                        av[i] = *reinterpret_cast<const float4*>(&xs[cur][tr + i * THR_T][k8 + sub * 4]);
 #pragma unroll
-                for (int j = 0; j < RN; ++j) {
-                    acc[i][j] = fmaf(av[i].x, bv[j].x, acc[i][j]);
-                    acc[i][j] = fmaf(av[i].y, bv[j].y, acc[i][j]);
-                    acc[i][j] = fmaf(av[i].z, bv[j].z, acc[i][j]);
-                    acc[i][j] = fmaf(av[i].w, bv[j].w, acc[i][j]);
+                    for (int j = 0; j < RN; ++j) {
+                        const uint32_t w0 = sub ? bw[j].z : bw[j].x;
+                        const uint32_t w1 = sub ? bw[j].w : bw[j].y;
+                        const float b0 = __uint_as_float(w0 << 16);
+                        const float b1 = __uint_as_float(w0 & 0xffff0000u);
+                        const float b2 = __uint_as_float(w1 << 16);
+                        const float b3 = __uint_as_float(w1 & 0xffff0000u);
+#pragma unroll
+                        for (int i = 0; i < RT; ++i) {
+                            acc[i][j] = fmaf(av[i].x, b0, acc[i][j]);
+                            acc[i][j] = fmaf(av[i].y, b1, acc[i][j]);
+                            acc[i][j] = fmaf(av[i].z, b2, acc[i][j]);
+                            acc[i][j] = fmaf(av[i].w, b3, acc[i][j]);
+                        }
+                    }
                 }
+            }
+        } else {
+#pragma unroll
+            for (int k4 = 0; k4 < BK; k4 += 4) {
+                float4 av[RT], bv[RN];
+#pragma unroll
+                for (int i = 0; i < RT; ++i) av[i] = *reinterpret_cast<const float4*>(&xs[cur][tr + i * THR_T][k4]);
+#pragma unroll
+                for (int j = 0; j < RN; ++j) bv[j] = *reinterpret_cast<const float4*>(&ws[cur][tc + j * THR_N][k4]);
+#pragma unroll
+                for (int i = 0; i < RT; ++i)
+#pragma unroll
+                    for (int j = 0; j < RN; ++j) {
+                        acc[i][j] = fmaf(av[i].x, bv[j].x, acc[i][j]);
+                        acc[i][j] = fmaf(av[i].y, bv[j].y, acc[i][j]);
+                        acc[i][j] = fmaf(av[i].z, bv[j].z, acc[i][j]);
+                        acc[i][j] = fmaf(av[i].w, bv[j].w, acc[i][j]);
+                    }
+            }
         }
     }
 
@@ -318,8 +349,18 @@ f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const float* __restrict
     }
 }
 
+template <int BT, int BN, int BK, int ST, int THR_T, int THR_N, int MIN_BLK, typename W = float, bool N_FIRST = false>
+__global__ void __launch_bounds__(THR_T * THR_N, MIN_BLK)
+f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const W* __restrict__ w, float* __restrict__ y,
+                            int64_t T, int64_t N, int64_t K) {
+    __shared__ __align__(16) float xs[ST][BT][BK + 4];
+    __shared__ __align__(16) W ws[ST][BN][BK + (sizeof(W) == 2 ? 8 : 4)];
+    f32_rows_dot_cpasync_stage<BT, BN, BK, ST, THR_T, THR_N, W, N_FIRST>(x, w, y, T, N, K, xs, ws);
+}
+
 constexpr int FD_T = 32, FD_N = 64, FD_K = 16;
-__global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restrict__ x, const float* __restrict__ w,
+template <typename W = float>
+__global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restrict__ x, const W* __restrict__ w,
                                                            float* __restrict__ y, int64_t T, int64_t N, int64_t K) {
     __shared__ __align__(16) float xs[FD_K][FD_T + 4];
     __shared__ __align__(16) float ws[FD_K][FD_N + 4];
@@ -337,7 +378,14 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int n = r + h * FD_T;
-                const float4 u = *reinterpret_cast<const float4*>(w + min(n0 + n, N - 1) * K + k0 + kq);
+                float4 u;
+                if constexpr (std::is_same_v<W, uint16_t>) {
+                    const uint2 bits = *reinterpret_cast<const uint2*>(w + min(n0 + n, N - 1) * K + k0 + kq);
+                    u = make_float4(__uint_as_float(bits.x << 16), __uint_as_float(bits.x & 0xffff0000u),
+                                    __uint_as_float(bits.y << 16), __uint_as_float(bits.y & 0xffff0000u));
+                } else {
+                    u = *reinterpret_cast<const float4*>(w + min(n0 + n, N - 1) * K + k0 + kq);
+                }
                 ws[kq][n] = u.x;
                 ws[kq + 1][n] = u.y;
                 ws[kq + 2][n] = u.z;
@@ -382,7 +430,7 @@ constexpr int GP_S = 8, GP_TT = 64;
 #else
 #define GP_CLUSTER_DIMS __cluster_dims__(1, 1, GP_S)
 #endif
-// In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (48 or 32)
+// In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (32, 48 or 64)
 template <class In, int GP_HV>
 __global__ void GP_CLUSTER_DIMS __launch_bounds__(128)
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
@@ -508,7 +556,9 @@ __global__ void __launch_bounds__(32 * GP_S)
     __trap();
 #else
     constexpr int GP_NF = 2 * GP_HV / 8;
-    __shared__ __align__(16) float part[GP_S][16][2 * GP_HV];   // 48 KiB at 48 value heads
+    // both products' partial sums at once up to 48 value heads (48 KiB); past that one product after the other
+    constexpr int GP_PASS = GP_HV > 48 ? 2 : 1, GP_PF = GP_NF / GP_PASS, GP_OUT = GP_HV / (2 * GP_S);
+    __shared__ __align__(16) float part[GP_S][16][8 * GP_PF];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int rank = warp;
     const int64_t tile0 = (int64_t) blockIdx.x * 16, t0 = tile0;
@@ -585,17 +635,33 @@ __global__ void __launch_bounds__(32 * GP_S)
             }
         }
     }
+    float ab[GP_OUT][2];   // a thread's gates: the two products' sums
 #pragma unroll
-    for (int j = 0; j < GP_NF; ++j) {
-        *reinterpret_cast<float2*>(&part[warp][g][8 * j + 2 * c]) = make_float2(acc[j][0], acc[j][1]);
-        *reinterpret_cast<float2*>(&part[warp][g + 8][8 * j + 2 * c]) = make_float2(acc[j][2], acc[j][3]);
+    for (int p = 0; p < GP_PASS; ++p) {
+        if (p > 0) __syncthreads();   // the first product's partial sums are read
+#pragma unroll
+        for (int j = 0; j < GP_PF; ++j) {
+            const float* v = acc[p * GP_PF + j];
+            *reinterpret_cast<float2*>(&part[warp][g][8 * j + 2 * c]) = make_float2(v[0], v[1]);
+            *reinterpret_cast<float2*>(&part[warp][g + 8][8 * j + 2 * c]) = make_float2(v[2], v[3]);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < GP_OUT; ++i) {
+            const int idx = tid + i * 32 * GP_S, tl = idx / GP_HV, h = idx % GP_HV;
+#pragma unroll
+            for (int u = 0; u < 2 / GP_PASS; ++u) {
+                float sum = 0.f;
+#pragma unroll
+                for (int q = 0; q < GP_S; ++q) sum += part[q][tl][u * GP_HV + h];
+                ab[i][p + u] = sum;
+            }
+        }
     }
-    __syncthreads();
-    for (int idx = tid; idx < 16 * GP_HV; idx += 32 * GP_S) {
-        const int tl = idx / GP_HV, h = idx % GP_HV;
-        float a = 0.f, b = 0.f;
 #pragma unroll
-        for (int q = 0; q < GP_S; ++q) { a += part[q][tl][h]; b += part[q][tl][GP_HV + h]; }
+    for (int i = 0; i < GP_OUT; ++i) {
+        const int idx = tid + i * 32 * GP_S, tl = idx / GP_HV, h = idx % GP_HV;
+        const float a = ab[i][0], b = ab[i][1];
         const int64_t t = tile0 + tl;
         if (t >= T) continue;
         const float v = a + dt[h];
