@@ -1,12 +1,12 @@
-// tests/kernels/fp8_a8_gemm_parity.cpp - the row-scaled E4M3 W8A8 product (fp8_gemm.hpp, fp8_a8_gemm_f32 / _bf16), GPU,
-// synthetic (no model):
+// tests/kernels/fp8_a8_gemm_parity.cpp - the row-scaled E4M3 W8A8 product (fp8_gemm.hpp, fp8_a8_gemm_f32), GPU, synthetic
+// (no model):
 //
 //   1. against a double-precision product of the same codes and scales: the codes' products are exact and the kernels
 //      sum them in FP32, then stage the scaled tile as BF16 (fp8_finish_mma_tile), so the FP32 output too is a BF16
 //      value: within half a BF16 step of the double value plus the FP32 sums' error;
 //   2. a token's outputs are bitwise the same whatever the launch's token count: the thin, mid and bulk tiles (up to 32,
 //      up to 256 and more tokens; thin for every count when the rows are not a multiple of 128) give a token the same
-//      bits, and the BF16 store is the FP32 value rounded to nearest even.
+//      bits.
 //
 //     build/fp8_a8_gemm_parity
 #include "basalt/kernels/fp8_gemm.hpp"
@@ -80,9 +80,7 @@ int main() {
         float* dxs = up(xs);
         uint16_t* dws = up(ws);
         float* dy = nullptr;
-        uint16_t* dyb = nullptr;
         CK(cudaMalloc(&dy, (size_t) TMAX * rows * 4));
-        CK(cudaMalloc(&dyb, (size_t) TMAX * rows * 2));
         // tokens [t0, t0 + T) as one launch
         const auto run = [&](int t0, int T) {
             K::Fp8A8Gemm g;
@@ -94,20 +92,17 @@ int main() {
             g.k = k;
             g.tokens = T;
             K::fp8_a8_gemm_f32(g, dy + (size_t) t0 * rows, nullptr);
-            K::fp8_a8_gemm_bf16(g, dyb + (size_t) t0 * rows, nullptr);
             CK(cudaGetLastError());
         };
         // every token in the widest launch (bulk tiles where the rows allow), then the reference against double
         run(0, TMAX);
         CK(cudaDeviceSynchronize());
         std::vector<float> ref((size_t) TMAX * rows);
-        std::vector<uint16_t> refb((size_t) TMAX * rows);
         CK(cudaMemcpy(ref.data(), dy, ref.size() * 4, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(refb.data(), dyb, refb.size() * 2, cudaMemcpyDeviceToHost));
         // a value's error in units of its bound: half a BF16 step (at most 2^-8 of it) plus 2^-20 of the products' absolute sum
         double worst = 0, worst_ref = 0;
         int worst_t = 0, worst_r = 0;
-        long bfbad = 0, nonbf = 0;
+        long nonbf = 0;
         for (int t = 0; t < TMAX; t += 7)
             for (int r = 0; r < rows; ++r) {
                 double s = 0, a = 0;
@@ -121,35 +116,27 @@ int main() {
                 const double e = std::fabs(s - ref[(size_t) t * rows + r]) / (std::ldexp(std::fabs(s), -8) + std::ldexp(a * sc, -20));
                 if (e > worst) { worst = e; worst_t = t; worst_r = r; worst_ref = s; }
             }
-        for (size_t i = 0; i < ref.size(); ++i) {
-            bfbad += refb[i] != bf16(ref[i]);
-            nonbf += f32(bf16(ref[i])) != ref[i];
-        }
-        const bool ok = worst <= 1.0 && bfbad == 0 && nonbf == 0;
+        for (size_t i = 0; i < ref.size(); ++i) nonbf += f32(bf16(ref[i])) != ref[i];
+        const bool ok = worst <= 1.0 && nonbf == 0;
         bad += !ok;
         std::printf("%s rows %d k %d, %d tokens: against double, the worst value at %.2f of its bound (token %d row %d: double "
-                    "%.9g, kernel %.9g); %ld FP32 values are not BF16 values, the BF16 store %ld differ\n", ok ? "ok  " : "FAIL",
-                    rows, k, TMAX, worst, worst_t, worst_r, worst_ref, (double) ref[(size_t) worst_t * rows + worst_r], nonbf,
-                    bfbad);
+                    "%.9g, kernel %.9g); %ld values are not BF16 values\n", ok ? "ok  " : "FAIL",
+                    rows, k, TMAX, worst, worst_t, worst_r, worst_ref, (double) ref[(size_t) worst_t * rows + worst_r], nonbf);
         // the same tokens in narrower launches, at the start and at the end of the range
         for (const int T : {1, 5, 32, 33, 100, 256, 257}) {
             for (const int t0 : {0, TMAX - T}) {
                 CK(cudaMemset(dy, 0xff, (size_t) TMAX * rows * 4));
-                CK(cudaMemset(dyb, 0xff, (size_t) TMAX * rows * 2));
                 run(t0, T);
                 CK(cudaDeviceSynchronize());
                 std::vector<float> got((size_t) T * rows);
-                std::vector<uint16_t> gotb((size_t) T * rows);
                 CK(cudaMemcpy(got.data(), dy + (size_t) t0 * rows, got.size() * 4, cudaMemcpyDeviceToHost));
-                CK(cudaMemcpy(gotb.data(), dyb + (size_t) t0 * rows, gotb.size() * 2, cudaMemcpyDeviceToHost));
-                const bool same = std::memcmp(got.data(), ref.data() + (size_t) t0 * rows, got.size() * 4) == 0 &&
-                                  std::memcmp(gotb.data(), refb.data() + (size_t) t0 * rows, gotb.size() * 2) == 0;
+                const bool same = std::memcmp(got.data(), ref.data() + (size_t) t0 * rows, got.size() * 4) == 0;
                 bad += !same;
                 std::printf("%s rows %d k %d: %3d tokens at %3d bitwise as in the %d-token launch\n", same ? "ok  " : "FAIL",
                             rows, k, T, t0, TMAX);
             }
         }
-        CK(cudaFree(dx)); CK(cudaFree(dw)); CK(cudaFree(dxs)); CK(cudaFree(dws)); CK(cudaFree(dy)); CK(cudaFree(dyb));
+        CK(cudaFree(dx)); CK(cudaFree(dw)); CK(cudaFree(dxs)); CK(cudaFree(dws)); CK(cudaFree(dy));
     }
     std::printf(bad ? "fp8_a8_gemm_parity: FAILED\n" : "fp8_a8_gemm_parity: all passed\n");
     return bad ? 1 : 0;
