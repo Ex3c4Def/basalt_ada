@@ -291,9 +291,8 @@ the fallback so the trap is never launched.
   `ds41_vision_reserve_test`, `elastic_array_test`). 8.9 on the 5090: 290 kernel tests, the same six fail as above. SASS of
   257 files upstream's; Flash-Next identical at fp16 and int8, and its 8.9 text at int8.
 - A/B, four pairs (600 W, DDR5-4800, int8 KV): decode 337.6 / 340.8 tok/s, 16K -0.7 %, 64K +0.3 %. Conv alone was slower
-  in all four (-3.7 % on average, against 7 % between runs of one build; level at a fixed text with swaps off). About
-  100 MiB less VRAM is free after loading (78-223 MiB against 219 and more; the server warns below 256; cause not
-  looked for).
+  in all four (-3.7 %; runs of one build differ by 7 %; level at a fixed text with swaps off). About 100 MiB less VRAM is
+  free after loading (78-223 MiB against 219 and more; the server warns below 256; cause not looked for).
 
 ## When a new build fails on the card
 An illegal-instruction or launch failure means a `__trap()` stub was launched: rerun with `CUDA_LAUNCH_BLOCKING=1`
